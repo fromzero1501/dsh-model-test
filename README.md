@@ -4,11 +4,12 @@ DSH 桌面端插件：在左侧栏提供「模型检测」独立页面，内嵌 
 
 ## 功能
 
-- 左侧栏「模型检测」入口，主区域原样加载 `https://www.aiapipk.com/detect/`（使用 DSH 桌面端原生内嵌浏览器，不受网站 `X-Frame-Options` 限制）。
+- 左侧栏「模型检测」入口，主区域加载 `https://www.aiapipk.com/detect/`（使用 DSH 桌面端原生内嵌浏览器，不受网站 `X-Frame-Options` 限制）。首次打开后会缓存检测页 HTML 与静态资源到本机，之后从本地缓存秒开；检测、查询等 API 始终实时转发到官网。
 - 顶部下拉框列出本机 DSH 已配置的供应商与模型；选中后自动把该模型的接口地址、API 密钥和模型名写入网站的检测栏。
 - 网站里的检测完成后自动存档到 `$DSH_HOME/model-test/archives/<jobId>.json`（本机 `DSH_HOME` 为 `C:\Users\Administrator\AppData\Roaming\dsh-desktop\harness`）；未设置 `DSH_HOME` 时回退 `~/.dsh/model-test/archives/`。
 - 存档同时保存网站当时渲染出的**结果面板 HTML 与样式表**（`styled` 字段）。打开存档默认用「官网样式」原样展示，也可切换到「结构化数据」看结论、指标、各模块原始结果和完整 JSON；可勾选两条记录并排对比。
-- 页面保留策略：切走即释放内嵌页面，检测结束后也释放，不在后台长期占用内存。网站自己的「本浏览器最近检测记录」保存在它的 localStorage 键 `aiapipk_model_detect_history_v1`，插件会在页面释放前把这一项镜像到 `$DSH_HOME/model-test/site-history.json`，下次打开或 DSH 重启后自动恢复（恢复时会重载一次页面）。只有在检测进行中切走时，页面才隐藏保留到任务结束、自动存档后再释放。
+- 页面保留策略：切走即释放内嵌页面并把承载容器完全隐藏、停止占位，检测结束后也释放，不在后台长期占用内存、不再遮挡其他插件页面。网站自己的「本浏览器最近检测记录」保存在它的 localStorage 键 `aiapipk_model_detect_history_v1`，插件会在页面释放前把这一项镜像到 `$DSH_HOME/model-test/site-history.json`，下次打开或 DSH 重启后自动恢复（恢复时会重载一次页面）。只有在检测进行中切走时，页面才隐藏保留到任务结束、自动存档后再释放。
+- 检测页缓存：首次使用后，页面 HTML 与 `/assets/` 等静态资源按内容缓存在 `$DSH_HOME/model-test/site-cache/`；页面每次从缓存直接返回并在后台校验/更新 HTML（超过 5 分钟触发刷新），静态资源命中磁盘缓存，检测接口一律不缓存。缓存不可用时会自动回退到官网直连。
 
 ## 安装
 
@@ -37,7 +38,8 @@ DSH 桌面端插件：在左侧栏提供「模型检测」独立页面，内嵌 
 - 选择模型时，宿主端把该模型的地址与密钥返回给渲染层，并直接写入网站检测栏；不经过第三方服务器，也不落盘。
 - 存档写入前会递归移除 `apiKey`、`authorization`、`accessToken`、`refreshToken`、`x-api-key`、`x-detect-token`、`secret`、`password` 等敏感字段；网站返回的原始快照中本来也不包含密钥。
 - 宿主端路由 `/api/dsh-model-test/*` 与 DSH 主机同源，并校验 DSH 连接鉴权、同源及回环地址；只返回 `GET /dsh-model-test/health` 作为无敏感信息的健康探针（仍受 DSH 全局鉴权约束）。
-- 存档与 `site-history.json` 都只在本机磁盘保存，不会自动上传或同步。`site-history.json` 是检测站自己 localStorage 记录的本地镜像，可能含它用于重新打开记录的 job `accessToken`（网站原本就将其存在本机浏览器里），仅放在插件私有数据目录，不写入存档、日志或仓库。
+- 检测页缓存服务只监听 `127.0.0.1` 的本机回环端口，使用随机路径令牌 + 仅本会话有效的 HttpOnly Cookie 鉴权；只转发到 `https://www.aiapipk.com` 一个上游，不提供任意地址代理。页面首次打开为迁移网站原有最近记录会直连官网一次，随后切换到本机缓存地址，网站原有 localStorage 最近记录会随备份恢复，其他网站本地状态不迁移。
+- 存档、`site-history.json` 与 `site-cache/` 都只在本机磁盘保存，不会自动上传或同步。`site-history.json` 是检测站自己 localStorage 记录的本地镜像，可能含它用于重新打开记录的 job `accessToken`（网站原本就将其存在本机浏览器里），仅放在插件私有数据目录，不写入存档、日志或仓库。
 - 网站里清空最近记录后，空列表会同步回本机镜像，下次打开不会把已清空的记录重新恢复出来。
 - 官网样式快照来自检测站自身的结果 DOM 与样式表，不包含 API Key 或 `accessToken`；渲染存档时放进禁用脚本的沙箱 iframe，并加内容安全策略，样式里若含脚本或 `</style>` 会被清理/转义。
 
@@ -45,7 +47,8 @@ DSH 桌面端插件：在左侧栏提供「模型检测」独立页面，内嵌 
 
 - 网站改版（DOM 选择器、检测接口、结果面板结构或任务状态字段变化）可能导致自动填充、自动存档或官网样式捕获失效，需要更新 `client.js` 里的 `dmtFillForm` / `dmtInstallHook` / `dmtCaptureReport`。
 - 自动填充依赖网站现有的三个输入控件：`#detect-address`、`input[aria-label="临时 API Key"]`、`#detect-model-input`。
-- 切走会释放内嵌页面，只有检测进行中才在后台保留到检测结束并自动存档；重新进入会重新加载检测页并从本机镜像恢复网站最近记录。镜像只覆盖检测站的最近记录键，不含网站其他 localStorage 项（例如管理台登录 token）；首次恢复需要一次页面重载。
+- 切走会释放内嵌页面，只有检测进行中才在后台保留到检测结束并自动存档；重新进入会从本机缓存加载检测页并从本机镜像恢复网站最近记录。镜像只覆盖检测站的最近记录键，不含网站其他 localStorage 项（例如管理台登录 token）；首次恢复需要一次页面重载。
+- 首次冷启动（缓存为空）仍需要等官网抓取一次检测页 HTML 与静态资源；之后打开使用本地缓存，检测接口的网络延迟仍照常存在。网站更新资源后，缓存 HTML 最多延迟约 5 分钟刷新；清掉 `site-cache/` 目录会回到首次直连迁移状态。
 - 官网样式捕获的是结果面板渲染瞬间的静态 DOM + CSS，不含交互脚本；检测站在那之后改版不会回改已有存档的样式。
 - 复用 DSH 桌面端内部浏览器桥（`globalThis.dshDesktop.browser`）；宿主升级若改变该协议，需要适配。
 

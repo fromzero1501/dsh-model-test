@@ -474,6 +474,9 @@ window.__ModuleLoader__.load({
       let resolveSeq = 0;
       let applyTimer = null;
       let pendingStartAt = 0;
+      let siteEntryUrl = SITE_URL;
+      let siteEntryMode = 'legacy';
+      let siteEntryLegacyMarked = false;
       let historyChecked = false;
       let historyRestoreAttempted = false;
       let historySyncing = false;
@@ -506,7 +509,7 @@ window.__ModuleLoader__.load({
         return { jobId: best.jobId, mode: best.mode, status: best.status, progressPercent: best.progressPercent, currentStep: best.currentStep, startedAt: best.startedAt };
       }
       function notifyJobs() {
-        setState({ activeJob: jobsSnapshot(), keepAlive: Boolean(!panelVisible && webview) });
+        setState({ activeJob: jobsSnapshot(), keepAlive: Boolean(!panelVisible && webview && detectionRunning()) });
       }
       function detectionRunning() {
         const now = Date.now();
@@ -547,6 +550,7 @@ window.__ModuleLoader__.load({
         let rect;
         try { rect = anchor.getBoundingClientRect(); } catch (e) { return; }
         setHolderRect(rect);
+        holder.style.display = 'flex';
         holder.style.zIndex = '5';
         holder.style.opacity = '1';
         holder.style.pointerEvents = 'auto';
@@ -554,10 +558,20 @@ window.__ModuleLoader__.load({
       }
       function hideHolderKeepAlive() {
         if (!holder) return;
+        holder.style.display = 'flex';
         holder.style.opacity = '0.01';
         holder.style.pointerEvents = 'none';
         holder.style.zIndex = '5';
         holder.style.visibility = 'visible';
+      }
+      function hideHolderFully() {
+        if (!holder) return;
+        holder.style.opacity = '0';
+        holder.style.pointerEvents = 'none';
+        holder.style.visibility = 'hidden';
+        holder.style.display = 'none';
+        holder.style.width = '0px';
+        holder.style.height = '0px';
       }
       function onShown() {
         if (disposed) return;
@@ -566,11 +580,12 @@ window.__ModuleLoader__.load({
         if (state.keepAlive) setState({ keepAlive: false });
       }
       function onHidden() {
-        if (!webview) return;
+        if (!webview) { hideHolderFully(); return; }
         if (detectionRunning()) {
           hideHolderKeepAlive();
           setState({ keepAlive: true, notice: '检测进行中，页面已在后台保留；完成后会自动存档并释放', noticeKind: 'info' });
         } else {
+          hideHolderFully();
           releaseGuest('切走释放').catch(function() {});
         }
       }
@@ -735,6 +750,10 @@ window.__ModuleLoader__.load({
           const code = '(' + dmtCaptureReport.toString() + ')()';
           const res = await webview.executeJavaScript(code);
           if (!res || typeof res !== 'object') return { ok: false, error: 'empty-capture' };
+          try {
+            const u = new URL(String(res.url || ''));
+            if (u.hostname === '127.0.0.1' && u.pathname.indexOf('/detect/') === 0) res.url = SITE_URL;
+          } catch (e) {}
           return res;
         } catch (e) {
           return { ok: false, error: msgOf(e) };
@@ -742,6 +761,26 @@ window.__ModuleLoader__.load({
       }
 
       function sleep(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); }
+
+      async function resolveSiteEntry() {
+        try {
+          const res = await fetch(API_BASE + '/site-entry', { headers: { accept: 'application/json' }, cache: 'no-store' });
+          const json = await res.json().catch(function() { return null; });
+          if (res.ok && json && json.ok && typeof json.url === 'string' && /^https?:\/\//i.test(json.url)) {
+            return { url: json.url, mode: json.mode === 'cached' ? 'cached' : 'legacy' };
+          }
+        } catch (e) {}
+        return { url: SITE_URL, mode: 'legacy' };
+      }
+
+      async function markLegacyMigrated() {
+        if (siteEntryMode !== 'legacy' || siteEntryLegacyMarked || !webview) return;
+        siteEntryLegacyMarked = true;
+        try {
+          const res = await fetch(API_BASE + '/site-entry/migrated', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+          if (!res.ok) siteEntryLegacyMarked = false;
+        } catch (e) { siteEntryLegacyMarked = false; }
+      }
 
       async function persistSiteHistory(value) {
         if (typeof value !== 'string' || !value) return false;
@@ -773,7 +812,7 @@ window.__ModuleLoader__.load({
         if (typeof current === 'string') {
           historyChecked = true;
           lastHistorySynced = null;
-          syncSiteHistoryFromGuest(true).catch(function() {});
+          await syncSiteHistoryFromGuest(true).catch(function() {});
           return false;
         }
         historyChecked = true;
@@ -833,6 +872,10 @@ window.__ModuleLoader__.load({
         polling = false;
         if (resizeObs) { try { resizeObs.disconnect(); } catch (e) {} resizeObs = null; }
         if (el) { try { el.remove(); } catch (e) {} }
+        hideHolderFully();
+        siteEntryUrl = SITE_URL;
+        siteEntryMode = 'legacy';
+        siteEntryLegacyMarked = false;
         if (id && br && typeof br.release === 'function') {
           try { await br.release(id); } catch (e) {}
         }
@@ -850,6 +893,12 @@ window.__ModuleLoader__.load({
         bridge = b;
         creating = true;
         const token = ++createToken;
+        let entry = { url: SITE_URL, mode: 'legacy' };
+        try { entry = await resolveSiteEntry(); } catch (e) {}
+        if (token !== createToken || disposed) { creating = false; return; }
+        siteEntryUrl = entry.url;
+        siteEntryMode = entry.mode;
+        siteEntryLegacyMarked = false;
         historyChecked = false;
         historyRestoreAttempted = false;
         historySyncing = false;
@@ -881,7 +930,7 @@ window.__ModuleLoader__.load({
             if (webview !== el) return;
             if (!hasLoadedTarget) {
               hasLoadedTarget = true;
-              try { el.loadURL(SITE_URL).catch(function(err) { if (webview === el) setState({ status: 'error', error: '加载检测页失败：' + msgOf(err) }); }); }
+              try { el.loadURL(siteEntryUrl).catch(function(err) { if (webview === el) setState({ status: 'error', error: '加载检测页失败：' + msgOf(err) }); }); }
               catch (err) { setState({ status: 'error', error: '加载检测页失败：' + msgOf(err) }); }
             }
           });
@@ -894,11 +943,14 @@ window.__ModuleLoader__.load({
             if (panelVisible) showHolder();
             ensureHistoryReady(el).then(function(reloaded) {
               if (webview !== el || !ready || reloaded) return;
-              historyChecked = true;
-              return installHook().then(function(ok) {
+              return markLegacyMigrated().then(function() {
+                if (webview !== el || !ready) return;
+                historyChecked = true;
+                return installHook().then(function(ok) {
                 if (webview !== el) return;
                 hookReady = ok;
                 if (ready) reapplySelection();
+                });
               });
             }).catch(function() {
               if (webview !== el) return;
@@ -923,9 +975,12 @@ window.__ModuleLoader__.load({
           holderEl.appendChild(el);
           webview = el;
           creating = false;
-          if (panelVisible) showHolder(); else hideHolderKeepAlive();
-          if (pollTimer) clearInterval(pollTimer);
-          pollTimer = setInterval(function() { tick().catch(function() {}); }, 500);
+          if (panelVisible) showHolder();
+          else { hideHolderFully(); releaseGuest('切走释放').catch(function() {}); }
+          if (webview === el) {
+            if (pollTimer) clearInterval(pollTimer);
+            pollTimer = setInterval(function() { tick().catch(function() {}); }, 500);
+          }
         } catch (e) {
           creating = false;
           try { if (el && el.remove) el.remove(); } catch (err) {}
@@ -1198,7 +1253,7 @@ window.__ModuleLoader__.load({
         statusText = statusLabel(ctl.activeJob.status) + (typeof ctl.activeJob.progressPercent === 'number' ? ' ' + ctl.activeJob.progressPercent + '%' : '') + (ctl.keepAlive ? ' · 后台保留中' : '');
       } else if (ctl.notice) { dotClass = ctl.noticeKind === 'error' ? 'error' : ctl.noticeKind === 'ok' ? 'ready' : 'info'; statusText = ctl.notice; }
       else if (ctl.applying) { dotClass = 'loading'; statusText = '正在读取本机模型配置…'; }
-      else if (ctl.keepAlive) { dotClass = 'info'; statusText = '检测页后台保留，网站记录不会因切换页面丢失'; }
+      else if (ctl.keepAlive) { dotClass = 'info'; statusText = '检测进行中，页面在后台保留；完成后自动存档并释放'; }
       else if (ctl.status === 'loading') { dotClass = 'loading'; statusText = '正在加载检测页…'; }
       else if (ctl.status === 'ready') { dotClass = 'ready'; statusText = '已连接检测页'; }
 
@@ -1435,6 +1490,7 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply: apply,
       __test: {
+        createController: createController,
         dmtInstallHook: dmtInstallHook,
         dmtFillForm: dmtFillForm,
         dmtReadSiteHistory: dmtReadSiteHistory,

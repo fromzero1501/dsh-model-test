@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import {
   summarizeSnapshot, createArchiveStore, listLocalModels, resolveLocalModel,
-  createRouteHandlers, sanitizeValue, resolveDataDir, normalizeStyled, createSiteHistoryStore
+  createRouteHandlers, sanitizeValue, resolveDataDir, normalizeStyled, createSiteHistoryStore, createSiteEntry
 } from '../index.js';
 
 const REF = 'TEST_A6API_KEY';
@@ -271,4 +272,144 @@ test('routes: site-history backup save/read is guarded and validates input', asy
   assert.equal((await call(route, fakeReq({ method: 'DELETE' }))).status, 405);
   const closed = createRouteHandlers(Object.assign({}, depsBase(), { dataDir: dir, getConnection: () => undefined }));
   assert.equal((await call(closed.find((r) => r.path === '/api/dsh-model-test/site-history'), fakeReq())).status, 503);
+});
+
+test('routes: site-entry and migration endpoints are guarded and expose only the entry URL', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dmt-entry-routes-'));
+  let migrated = 0;
+  const fakeSiteEntry = {
+    async getEntry() { return { url: 'http://127.0.0.1:57321/detect/?__dmt=abc', mode: 'cached' }; },
+    async markMigrated() { migrated += 1; return { url: 'http://127.0.0.1:57321/detect/?__dmt=abc', mode: 'cached' }; },
+    dispose() {}
+  };
+  const allowed = () => ({ admit: () => ({ peer: { id: 'local' } }) });
+  const handlers = createRouteHandlers(Object.assign({}, depsBase(), { dataDir: dir, siteEntry: fakeSiteEntry, getConnection: allowed }));
+  const entryRoute = handlers.find((r) => r.path === '/api/dsh-model-test/site-entry');
+  const migratedRoute = handlers.find((r) => r.path === '/api/dsh-model-test/site-entry/migrated');
+  const entry = await call(entryRoute, fakeReq());
+  assert.equal(entry.status, 200);
+  assert.equal(entry.json.mode, 'cached');
+  assert.equal(entry.json.url.includes('__dmt='), true);
+  assert.equal((await call(entryRoute, fakeReq({ method: 'POST' }))).status, 405);
+  assert.equal((await call(migratedRoute, fakeReq())).status, 405);
+  const done = await call(migratedRoute, fakeReq({ method: 'POST' }));
+  assert.equal(done.status, 200);
+  assert.equal(done.json.mode, 'cached');
+  assert.equal(migrated, 1);
+  assert.equal((await call(entryRoute, fakeReq({ headers: { 'sec-fetch-site': 'cross-site' } }))).status, 403);
+  const closed = createRouteHandlers(Object.assign({}, depsBase(), { dataDir: dir, siteEntry: fakeSiteEntry, getConnection: () => undefined }));
+  assert.equal((await call(closed.find((r) => r.path === '/api/dsh-model-test/site-entry'), fakeReq())).status, 503);
+});
+
+test('site cache server: session guard, cached document/assets, live API proxy and migration entry', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dmt-site-cache-'));
+  let detectHits = 0;
+  let assetHits = 0;
+  const upstream = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'GET' && u.pathname === '/detect/') {
+        detectHits += 1;
+        const body = '<!doctype html><html><head><title>Fake Detect</title></head><body><div id="root">fake</div></body></html>';
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'last-modified': 'Wed, 29 Dec 2026 10:00:00 GMT' });
+        res.end(body);
+        return;
+      }
+      if (req.method === 'GET' && u.pathname === '/assets/app.js') {
+        assetHits += 1;
+        res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+        res.end('console.log("fake-asset");');
+        return;
+      }
+      if (u.pathname === '/api/detect/meta') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=300' });
+        res.end(JSON.stringify({ method: req.method, cookie: req.headers.cookie || '', origin: req.headers.origin || '', host: req.headers.host || '' }));
+        return;
+      }
+      if (u.pathname === '/api/detect/echo') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ method: req.method, body: Buffer.concat(chunks).toString('utf8'), tokenHeader: req.headers['x-detect-token'] || null, origin: req.headers.origin || '', cookie: req.headers.cookie || '' }));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('upstream not found');
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upPort = upstream.address().port;
+  const upstreamOrigin = 'http://127.0.0.1:' + upPort;
+  const entry = createSiteEntry(tmp, { upstreamOrigin, port: 0 });
+  try {
+    const legacy = await entry.getEntry();
+    assert.equal(legacy.mode, 'legacy');
+    assert.equal(legacy.url, upstreamOrigin + '/detect/');
+    const migrated = await entry.markMigrated();
+    assert.equal(migrated.mode, 'cached');
+    const entryUrl = new URL(migrated.url);
+    assert.equal(entryUrl.pathname, '/detect/');
+    const token = entryUrl.searchParams.get('__dmt');
+    assert.match(token, /^[a-f0-9]{32}$/);
+
+    const first = await fetch(migrated.url, { redirect: 'manual' });
+    assert.equal(first.status, 200);
+    const html = await first.text();
+    assert.match(html, /Fake Detect/);
+    assert.match(html, /__dmt/);
+    const setCookie = first.headers.getSetCookie ? first.headers.getSetCookie()[0] : first.headers.get('set-cookie');
+    assert.match(String(setCookie), /^dmt_site_session=[a-f0-9]{32}; Path=\/; HttpOnly; SameSite=Lax/);
+    const cookie = String(setCookie).split(';')[0];
+    const hitsAfterFirst = detectHits;
+    assert.ok(hitsAfterFirst >= 1);
+    const second = await fetch(migrated.url, { headers: { cookie }, redirect: 'manual' });
+    assert.equal(second.status, 200);
+    assert.match(await second.text(), /Fake Detect/);
+    assert.equal(detectHits, hitsAfterFirst);
+
+    const noCookie = await fetch(entryUrl.origin + '/api/detect/meta');
+    assert.equal(noCookie.status, 403);
+    const meta = await fetch(entryUrl.origin + '/api/detect/meta', { headers: { cookie, origin: entryUrl.origin, referer: entryUrl.origin + '/detect/' } });
+    assert.equal(meta.status, 200);
+    const metaJson = await meta.json();
+    assert.equal(metaJson.host, '127.0.0.1:' + upPort);
+    assert.equal(metaJson.origin, upstreamOrigin);
+    assert.equal(metaJson.cookie, '');
+
+    const assetNoCookie = await fetch(entryUrl.origin + '/assets/app.js');
+    assert.equal(assetNoCookie.status, 403);
+    const asset = await fetch(entryUrl.origin + '/assets/app.js', { headers: { cookie } });
+    assert.equal(asset.status, 200);
+    assert.equal(asset.headers.get('x-dmt-cache'), 'miss');
+    assert.equal(await asset.text(), 'console.log("fake-asset");');
+    assert.equal(assetHits, 1);
+    const assetAgain = await fetch(entryUrl.origin + '/assets/app.js', { headers: { cookie } });
+    assert.equal(assetAgain.status, 200);
+    assert.equal(assetAgain.headers.get('x-dmt-cache'), 'hit');
+    assert.equal(await assetAgain.text(), 'console.log("fake-asset");');
+    assert.equal(assetHits, 1);
+
+    const echo = await fetch(entryUrl.origin + '/api/detect/echo', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-detect-token': 'job-token', origin: entryUrl.origin },
+      body: JSON.stringify({ hello: 'world' })
+    });
+    assert.equal(echo.status, 200);
+    const echoJson = await echo.json();
+    assert.equal(echoJson.method, 'POST');
+    assert.equal(JSON.parse(echoJson.body).hello, 'world');
+    assert.equal(echoJson.tokenHeader, 'job-token');
+    assert.equal(echoJson.origin, upstreamOrigin);
+    assert.equal(echoJson.cookie, '');
+
+    const wrong = await fetch(entryUrl.origin + '/detect/?__dmt=wrong', { redirect: 'manual' });
+    assert.equal(wrong.status, 302);
+    assert.equal(wrong.headers.get('location'), upstreamOrigin + '/detect/');
+    assert.ok(fs.existsSync(path.join(tmp, 'site-cache', 'detect.html')));
+    assert.ok(fs.existsSync(path.join(tmp, 'site-cache', 'assets')));
+  } finally {
+    entry.dispose();
+    await new Promise((resolve) => upstream.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-test",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DSH desktop model-test page: embeds AIAPIPK detect tool, fills local DSH provider credentials, keeps the site's browser records across page switches, and archives both structured results and the site-styled report for comparison.",
   "type": "module",
   "license": "MIT",

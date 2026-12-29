@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 
 export const name = 'dsh-model-test';
-export const version = '0.3.0';
+export const version = '0.4.0';
 
 const ROUTE_PREFIX = '/api/dsh-model-test';
 const HEALTH_PATH = '/dsh-model-test/health';
@@ -14,6 +16,19 @@ const MAX_STYLED_HTML = 2 * 1000 * 1000;
 const MAX_STYLED_CSS = 3 * 1000 * 1000;
 const SITE_HISTORY_KEY = 'aiapipk_model_detect_history_v1';
 const MAX_SITE_HISTORY_BYTES = 1024 * 1024;
+const SITE_ORIGIN = 'https://www.aiapipk.com';
+const SITE_ENTRY_PATH = '/detect/';
+const SITE_CACHE_SUBDIR = 'site-cache';
+const SITE_COOKIE = 'dmt_site_session';
+const SITE_HTML_REFRESH_MS = 5 * 60 * 1000;
+const SITE_UPSTREAM_TIMEOUT_MS = 20000;
+const SITE_HTML_MAX_BYTES = 2 * 1024 * 1024;
+const SITE_ASSET_MAX_CACHE_BYTES = 4 * 1024 * 1024;
+const SITE_ASSET_MAX_FILES = 300;
+const SITE_PORT_CANDIDATES = [57321, 57322, 57323, 57324, 57325, 57326, 57327, 57328];
+const SITE_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
+const SITE_ENTRY_SCRIPT = '<script>(function(){try{var u=new URL(location.href);if(u.searchParams.has("__dmt")){u.searchParams.delete("__dmt");history.replaceState(null,"",u.pathname+u.search+u.hash);}}catch(e){}})();</script>';
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 const SENSITIVE_KEY = /^(?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|secret|x-detect-token|x-api-key|accessToken)$/i;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,120}$/;
 
@@ -398,9 +413,450 @@ export async function resolveLocalModel({ llm, settings, credentials }, provider
   return { provider: cfg.provider, providerName: asString(profile.displayName || cfg.displayName || cfg.provider, 160), modelId, modelName: asString(modelName, 200), baseURL, apiKey };
 }
 
+/* Cached local entry for the detection page. The site serves its HTML with
+   Cache-Control: no-store and a cold document fetch dominates most opens. This
+   reverse proxy caches the document and its hashed static assets in the plugin
+   data directory, forwards every API call live, and uses a per-process session
+   cookie/path token so it is not an open proxy. Assets/handlers are bound to one
+   fixed upstream host; no request can point it at another origin. */
+export function createSiteEntry(baseDir = resolveDataDir(), options = {}) {
+  const upstreamOrigin = String(options.upstreamOrigin || SITE_ORIGIN).replace(/\/+$/, '');
+  const dir = path.join(baseDir, SITE_CACHE_SUBDIR);
+  const metaFile = path.join(dir, 'meta.json');
+  const htmlFile = path.join(dir, 'detect.html');
+  const htmlMetaFile = path.join(dir, 'detect.meta.json');
+  const assetsDir = path.join(dir, 'assets');
+  let token = crypto.randomBytes(16).toString('hex');
+  let origin = null;
+  let started = null;
+  let server = null;
+  let disposed = false;
+  let refreshPromise = null;
+  let memoryHtml = null;
+  const sockets = new Set();
+  const upstreamRequests = new Set();
+
+  function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+  function ensureDir() { fs.mkdirSync(dir, { recursive: true }); }
+  function atomicWrite(file, data, mode) {
+    const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+    fs.writeFileSync(tmp, data, { encoding: 'utf8', mode: mode || 0o600 });
+    fs.renameSync(tmp, file);
+  }
+  function atomicWriteBuffer(file, data, mode) {
+    const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+    fs.writeFileSync(tmp, data, { mode: mode || 0o600 });
+    fs.renameSync(tmp, file);
+  }
+  function readMeta() {
+    try { const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')); return meta && typeof meta === 'object' ? meta : {}; }
+    catch (error) { return {}; }
+  }
+  function writeMeta(patch) {
+    ensureDir();
+    const meta = Object.assign(readMeta(), patch);
+    atomicWrite(metaFile, JSON.stringify(meta), 0o600);
+    return meta;
+  }
+  function readHtmlMeta() {
+    try { return JSON.parse(fs.readFileSync(htmlMetaFile, 'utf8')) || {}; } catch (error) { return {}; }
+  }
+  function getCachedHtml() {
+    if (memoryHtml) return memoryHtml;
+    try {
+      if (!fs.existsSync(htmlFile)) return null;
+      const html = fs.readFileSync(htmlFile, 'utf8');
+      const meta = readHtmlMeta();
+      const fetchedAt = Date.parse(meta.fetchedAt || '') || fs.statSync(htmlFile).mtimeMs;
+      memoryHtml = { html, fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : 0, etag: meta.etag || null, lastModified: meta.lastModified || null };
+      return memoryHtml;
+    } catch (error) { return null; }
+  }
+  function injectEntryScript(html) {
+    const head = /<head[^>]*>/i.exec(html);
+    if (head) {
+      const at = head.index + head[0].length;
+      return html.slice(0, at) + SITE_ENTRY_SCRIPT + html.slice(at);
+    }
+    return SITE_ENTRY_SCRIPT + html;
+  }
+  function upstreamFetch(targetUrl, fetchOptions = {}) {
+    const headers = Object.assign({ 'accept-encoding': 'identity', 'user-agent': SITE_USER_AGENT }, fetchOptions.headers || {});
+    const maxBytes = fetchOptions.maxBytes || (8 * 1024 * 1024);
+    const maxRedirects = fetchOptions.redirects === undefined ? 3 : fetchOptions.redirects;
+    const timeoutMs = fetchOptions.timeoutMs || SITE_UPSTREAM_TIMEOUT_MS;
+    return new Promise((resolve, reject) => {
+      let url;
+      try { url = new URL(targetUrl); } catch (error) { reject(error); return; }
+      const lib = url.protocol === 'http:' ? http : https;
+      const req = lib.request({
+        protocol: url.protocol, hostname: url.hostname, port: url.port || undefined,
+        path: url.pathname + url.search, method: 'GET', headers
+      }, (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location && maxRedirects > 0) {
+          res.resume();
+          let next;
+          try { next = new URL(res.headers.location, url).href; } catch (error) { reject(error); return; }
+          upstreamFetch(next, Object.assign({}, fetchOptions, { redirects: maxRedirects - 1 })).then(resolve, reject);
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > maxBytes) { req.destroy(new Error('upstream response too large')); return; }
+          chunks.push(chunk);
+        });
+        res.on('end', () => resolve({ status, headers: res.headers, body: Buffer.concat(chunks) }));
+        res.on('error', reject);
+      });
+      req.setTimeout(timeoutMs, () => req.destroy(new Error('upstream timeout')));
+      req.on('error', reject);
+      req.end();
+    });
+  }
+  function writeHtmlMeta(meta) { ensureDir(); atomicWrite(htmlMetaFile, JSON.stringify(meta), 0o600); }
+  function refreshHtml() {
+    if (refreshPromise) return refreshPromise;
+    refreshPromise = (async () => {
+      const cached = getCachedHtml();
+      const headers = { accept: 'text/html,application/xhtml+xml' };
+      if (cached && cached.etag) headers['if-none-match'] = cached.etag;
+      if (cached && cached.lastModified) headers['if-modified-since'] = cached.lastModified;
+      const r = await upstreamFetch(upstreamOrigin + SITE_ENTRY_PATH, { headers, maxBytes: SITE_HTML_MAX_BYTES, timeoutMs: SITE_UPSTREAM_TIMEOUT_MS });
+      const fetchedAt = Date.now();
+      if (r.status === 304 && cached) {
+        memoryHtml = Object.assign({}, cached, { fetchedAt });
+        writeHtmlMeta({ etag: cached.etag, lastModified: cached.lastModified, fetchedAt: new Date(fetchedAt).toISOString() });
+        return memoryHtml;
+      }
+      if (r.status !== 200) throw new Error('upstream detect html status ' + r.status);
+      const contentType = String(r.headers['content-type'] || '');
+      if (contentType && contentType.indexOf('text/html') < 0) throw new Error('unexpected upstream detect content type');
+      const html = r.body.toString('utf8');
+      const etag = r.headers.etag || null;
+      const lastModified = r.headers['last-modified'] || null;
+      ensureDir();
+      atomicWrite(htmlFile, html, 0o600);
+      writeHtmlMeta({ etag, lastModified, fetchedAt: new Date(fetchedAt).toISOString() });
+      memoryHtml = { html, fetchedAt, etag, lastModified };
+      return memoryHtml;
+    })().finally(() => { refreshPromise = null; });
+    return refreshPromise;
+  }
+  function prewarm() {
+    const cached = getCachedHtml();
+    if (cached && Date.now() - cached.fetchedAt < SITE_HTML_REFRESH_MS) return Promise.resolve(cached);
+    return refreshHtml().catch(() => null);
+  }
+  function setTokenCookieHeader(extraHeaders) {
+    extraHeaders['set-cookie'] = SITE_COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Lax';
+  }
+  function requestHasToken(req) {
+    const cookie = req.headers && req.headers.cookie;
+    if (typeof cookie !== 'string') return false;
+    for (const part of cookie.split(';')) {
+      const at = part.indexOf('=');
+      if (at < 0) continue;
+      if (part.slice(0, at).trim() === SITE_COOKIE && part.slice(at + 1).trim() === token) return true;
+    }
+    return false;
+  }
+  function stripEntryQuery(search) {
+    try {
+      const params = new URLSearchParams(search || '');
+      params.delete('__dmt');
+      const out = params.toString();
+      return out ? '?' + out : '';
+    } catch (error) { return search || ''; }
+  }
+  function isCacheableAsset(pathname) {
+    if (pathname.startsWith('/assets/')) return true;
+    return /\.(?:js|mjs|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|json|txt|map|wasm|webmanifest)$/i.test(pathname);
+  }
+  function guessContentType(pathname) {
+    const ext = (/\.([a-z0-9]+)$/i.exec(pathname) || [])[1];
+    const map = {
+      js: 'application/javascript; charset=utf-8', mjs: 'application/javascript; charset=utf-8',
+      css: 'text/css; charset=utf-8', json: 'application/json; charset=utf-8', txt: 'text/plain; charset=utf-8',
+      map: 'application/json; charset=utf-8', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+      webp: 'image/webp', gif: 'image/gif', ico: 'image/x-icon', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf', wasm: 'application/wasm'
+    };
+    return map[(ext || '').toLowerCase()] || 'application/octet-stream';
+  }
+  function assetPaths(key) {
+    return { body: path.join(assetsDir, key + '.bin'), meta: path.join(assetsDir, key + '.json') };
+  }
+  function readAsset(key, requestPath) {
+    try {
+      const paths = assetPaths(key);
+      if (!fs.existsSync(paths.body) || !fs.existsSync(paths.meta)) return null;
+      const meta = JSON.parse(fs.readFileSync(paths.meta, 'utf8'));
+      if (!meta || meta.key !== key || meta.path !== requestPath) return null;
+      const body = fs.readFileSync(paths.body);
+      return { body, contentType: meta.contentType || guessContentType(requestPath), key };
+    } catch (error) { return null; }
+  }
+  function pruneAssets() {
+    try {
+      const bins = fs.readdirSync(assetsDir).filter((name) => name.endsWith('.bin'));
+      if (bins.length <= SITE_ASSET_MAX_FILES) return;
+      const stats = bins.map((name) => {
+        const file = path.join(assetsDir, name);
+        let mtime = 0;
+        try { mtime = fs.statSync(file).mtimeMs; } catch (error) {}
+        return { name, mtime };
+      }).sort((a, b) => a.mtime - b.mtime);
+      const remove = stats.slice(0, Math.max(1, stats.length - SITE_ASSET_MAX_FILES + 30));
+      for (const item of remove) {
+        try { fs.rmSync(path.join(assetsDir, item.name), { force: true }); } catch (error) {}
+        try { fs.rmSync(path.join(assetsDir, item.name.replace(/\.bin$/, '.json')), { force: true }); } catch (error) {}
+      }
+    } catch (error) {}
+  }
+  function saveAsset(key, requestPath, body, contentType) {
+    if (body.length > SITE_ASSET_MAX_CACHE_BYTES) return;
+    try {
+      ensureDir();
+      fs.mkdirSync(assetsDir, { recursive: true });
+      const paths = assetPaths(key);
+      atomicWriteBuffer(paths.body, body, 0o600);
+      atomicWrite(paths.meta, JSON.stringify({ key, path: requestPath, contentType, bytes: body.length, fetchedAt: new Date().toISOString() }), 0o600);
+      pruneAssets();
+    } catch (error) {}
+  }
+  function respondAsset(req, res, asset, cacheState) {
+    const headers = {
+      'content-type': asset.contentType,
+      'content-length': String(asset.body.length),
+      'cache-control': 'public, max-age=2592000, immutable',
+      'x-dmt-cache': cacheState
+    };
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') res.end(); else res.end(asset.body);
+  }
+  async function serveAsset(req, res, u) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
+    const requestPath = u.pathname + stripEntryQuery(u.search);
+    const key = crypto.createHash('sha256').update(requestPath).digest('hex');
+    const cached = readAsset(key, requestPath);
+    if (cached) { respondAsset(req, res, cached, 'hit'); return; }
+    let upstream;
+    try {
+      const headers = {
+        accept: typeof req.headers.accept === 'string' ? req.headers.accept : '*/*',
+        'accept-encoding': 'identity',
+        referer: upstreamOrigin + SITE_ENTRY_PATH
+      };
+      if (typeof req.headers['user-agent'] === 'string') headers['user-agent'] = req.headers['user-agent'];
+      upstream = await upstreamFetch(upstreamOrigin + requestPath, { headers, maxBytes: SITE_ASSET_MAX_CACHE_BYTES * 2, timeoutMs: SITE_UPSTREAM_TIMEOUT_MS });
+    } catch (error) {
+      if (cached) { respondAsset(req, res, cached, 'stale'); return; }
+      proxyRequest(req, res, u);
+      return;
+    }
+    if (upstream.status !== 200) {
+      res.writeHead(upstream.status || 502, { 'content-type': upstream.headers['content-type'] || 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(req.method === 'HEAD' ? undefined : upstream.body);
+      return;
+    }
+    const contentType = upstream.headers['content-type'] || guessContentType(requestPath);
+    if (upstream.body.length <= SITE_ASSET_MAX_CACHE_BYTES) {
+      saveAsset(key, requestPath, upstream.body, contentType);
+      respondAsset(req, res, { body: upstream.body, contentType, key }, 'miss');
+      return;
+    }
+    res.writeHead(200, { 'content-type': contentType, 'content-length': String(upstream.body.length), 'cache-control': 'no-store' });
+    if (req.method === 'HEAD') res.end(); else res.end(upstream.body);
+  }
+  async function serveDetectHtml(req, res, extraHeaders) {
+    let cached = getCachedHtml();
+    if (cached && Date.now() - cached.fetchedAt > SITE_HTML_REFRESH_MS) {
+      refreshHtml().catch(() => {});
+    }
+    if (!cached) {
+      try { cached = await refreshHtml(); } catch (error) { cached = null; }
+    }
+    if (!cached) {
+      res.writeHead(302, Object.assign({ location: upstreamOrigin + SITE_ENTRY_PATH, 'cache-control': 'no-store' }, extraHeaders));
+      res.end();
+      return;
+    }
+    const body = Buffer.from(injectEntryScript(cached.html), 'utf8');
+    const headers = Object.assign({
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': String(body.length),
+      'cache-control': 'no-store',
+      'x-dmt-cache': cached.fetchedAt ? 'hit' : 'miss'
+    }, extraHeaders);
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') res.end(); else res.end(body);
+  }
+  function proxyRequest(req, res, u) {
+    const targetPath = u.pathname.replace(/^\/detect$/, '/detect/');
+    const target = new URL(upstreamOrigin + targetPath + stripEntryQuery(u.search));
+    const lib = target.protocol === 'http:' ? http : https;
+    const headers = {};
+    for (const [key, value] of Object.entries(req.headers || {})) {
+      const lower = key.toLowerCase();
+      if (HOP_BY_HOP.has(lower) || lower === 'host' || lower === 'cookie') continue;
+      headers[lower] = Array.isArray(value) ? value.join(', ') : value;
+    }
+    headers.host = target.host;
+    if (headers.origin) headers.origin = upstreamOrigin;
+    if (typeof headers.referer === 'string') headers.referer = upstreamOrigin + SITE_ENTRY_PATH;
+    const upReq = lib.request({
+      protocol: target.protocol, hostname: target.hostname, port: target.port || undefined,
+      path: target.pathname + target.search, method: req.method, headers
+    }, (upRes) => {
+      const outHeaders = {};
+      for (const [key, value] of Object.entries(upRes.headers || {})) {
+        const lower = key.toLowerCase();
+        if (HOP_BY_HOP.has(lower) || lower === 'set-cookie') continue;
+        outHeaders[key] = value;
+      }
+      if (typeof outHeaders.location === 'string' && outHeaders.location.indexOf(upstreamOrigin) === 0) {
+        outHeaders.location = outHeaders.location.slice(upstreamOrigin.length) || '/';
+      }
+      res.writeHead(upRes.statusCode || 502, outHeaders);
+      upRes.pipe(res);
+    });
+    upstreamRequests.add(upReq);
+    upReq.on('close', () => upstreamRequests.delete(upReq));
+    upReq.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: '上游请求失败' }));
+      } else { try { res.destroy(); } catch (error) {} }
+    });
+    req.on('aborted', () => { try { upReq.destroy(); } catch (error) {} });
+    res.on('close', () => { if (!res.writableEnded) { try { upReq.destroy(); } catch (error) {} } });
+    req.pipe(upReq);
+  }
+  async function handleRequest(req, res) {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const isEntry = u.pathname === '/detect/' || u.pathname === '/detect';
+    if (isEntry) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
+      const queryToken = u.searchParams.get('__dmt');
+      const cookieOk = requestHasToken(req);
+      if (!cookieOk && queryToken !== token) {
+        res.writeHead(302, { location: upstreamOrigin + SITE_ENTRY_PATH, 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      const extraHeaders = {};
+      if (queryToken === token) setTokenCookieHeader(extraHeaders);
+      await serveDetectHtml(req, res, extraHeaders);
+      return;
+    }
+    if (!requestHasToken(req)) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('forbidden');
+      return;
+    }
+    if (u.pathname.startsWith('/api/')) { proxyRequest(req, res, u); return; }
+    if (isCacheableAsset(u.pathname)) { await serveAsset(req, res, u); return; }
+    proxyRequest(req, res, u);
+  }
+  function listenOn(port) {
+    return new Promise((resolve, reject) => {
+      const srv = http.createServer((req, res) => {
+        Promise.resolve(handleRequest(req, res)).catch(() => {
+          try { if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' }); res.end(); } catch (error) {}
+        });
+      });
+      let settled = false;
+      const onError = (error) => { if (settled) return; settled = true; reject(error); };
+      srv.once('error', onError);
+      srv.once('listening', () => {
+        if (settled) return;
+        settled = true;
+        srv.removeListener('error', onError);
+        srv.on('error', () => {});
+        resolve(srv);
+      });
+      srv.on('connection', (sock) => { sockets.add(sock); sock.on('close', () => sockets.delete(sock)); });
+      srv.listen(port, '127.0.0.1');
+    });
+  }
+  async function ensureStarted() {
+    if (disposed) throw new Error('site cache disposed');
+    if (started) return started;
+    started = (async () => {
+      ensureDir();
+      let srv = null;
+      let lastError = null;
+      const candidates = [];
+      if (Number.isInteger(options.port) && options.port >= 0 && options.port <= 65535) {
+        candidates.push(options.port);
+        if (options.port !== 0) candidates.push(0);
+      } else {
+        const meta = readMeta();
+        if (Number.isInteger(meta.port) && meta.port >= 1024 && meta.port <= 65535) candidates.push(meta.port);
+        for (const candidate of SITE_PORT_CANDIDATES) if (!candidates.includes(candidate)) candidates.push(candidate);
+        candidates.push(0);
+      }
+      for (const candidate of candidates) {
+        const attempts = candidate === 0 ? 1 : 5;
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          try { srv = await listenOn(candidate); break; }
+          catch (error) {
+            lastError = error;
+            if (error && error.code === 'EADDRINUSE' && candidate !== 0 && attempt < attempts - 1) { await sleep(120); continue; }
+            break;
+          }
+        }
+        if (srv) break;
+      }
+      if (!srv) throw lastError || new Error('site cache listen failed');
+      if (disposed) { try { srv.close(); } catch (error) {} throw new Error('site cache disposed'); }
+      server = srv;
+      const addr = srv.address();
+      origin = 'http://127.0.0.1:' + (addr && addr.port);
+      const chosenPort = addr && addr.port;
+      if (Number.isInteger(options.port) && options.port === 0) { /* test ephemeral port, do not persist */ }
+      else writeMeta({ port: chosenPort });
+      return { origin, port: chosenPort, token };
+    })();
+    started.catch(() => { started = null; });
+    return started;
+  }
+  async function getEntry() {
+    const info = await ensureStarted();
+    prewarm();
+    const meta = readMeta();
+    if (meta.originMigrated !== true) return { url: upstreamOrigin + SITE_ENTRY_PATH, mode: 'legacy' };
+    return { url: info.origin + SITE_ENTRY_PATH + '?__dmt=' + token, mode: 'cached' };
+  }
+  async function markMigrated() {
+    const info = await ensureStarted();
+    writeMeta({ originMigrated: true, migratedAt: new Date().toISOString() });
+    prewarm();
+    return { url: info.origin + SITE_ENTRY_PATH + '?__dmt=' + token, mode: 'cached' };
+  }
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const upReq of upstreamRequests) { try { upReq.destroy(); } catch (error) {} }
+    upstreamRequests.clear();
+    if (server) {
+      try { server.close(); } catch (error) {}
+      for (const sock of sockets) { try { sock.destroy(); } catch (error) {} }
+      sockets.clear();
+      server = null;
+    }
+    started = null;
+    server = null;
+  }
+  return { getEntry, markMigrated, dispose, ensureStarted };
+}
+
 export function createRouteHandlers(deps) {
   const store = deps.store || createArchiveStore(deps.dataDir || resolveDataDir());
   const siteHistory = deps.siteHistoryStore || createSiteHistoryStore(deps.dataDir || resolveDataDir());
+  const siteEntry = deps.siteEntry || createSiteEntry(deps.dataDir || resolveDataDir());
   const getConnection = deps.getConnection || (() => undefined);
   const guard = async (req, res) => {
     const rejection = admissionRejection(req, getConnection());
@@ -460,6 +916,18 @@ export function createRouteHandlers(deps) {
     try { writeJson(res, 200, siteHistory.save(body && body.value)); }
     catch (error) { writeJson(res, 400, { ok: false, error: '站点记录写入失败', code: error && error.code || 'SITE_HISTORY_FAILED' }); }
   } });
+  routes.push({ kind: 'exact', path: ROUTE_PREFIX + '/site-entry', handler: async (req, res) => {
+    if (!(await guard(req, res))) return;
+    if (req.method !== 'GET') { writeJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+    try { const entry = await siteEntry.getEntry(); writeJson(res, 200, { ok: true, url: entry.url, mode: entry.mode }); }
+    catch (error) { writeJson(res, 500, { ok: false, error: '检测页缓存准备失败', code: 'SITE_ENTRY_FAILED' }); }
+  } });
+  routes.push({ kind: 'exact', path: ROUTE_PREFIX + '/site-entry/migrated', handler: async (req, res) => {
+    if (!(await guard(req, res))) return;
+    if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+    try { const entry = await siteEntry.markMigrated(); writeJson(res, 200, { ok: true, url: entry.url, mode: entry.mode }); }
+    catch (error) { writeJson(res, 500, { ok: false, error: '检测页缓存准备失败', code: 'SITE_ENTRY_FAILED' }); }
+  } });
   routes.push({ kind: 'exact', path: ROUTE_PREFIX + '/archives/detail', handler: async (req, res) => {
     if (!(await guard(req, res))) return;
     if (req.method !== 'GET') { writeJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
@@ -490,9 +958,13 @@ export function apply(ctx) {
     const llm = sctx.get('llm');
     const settings = sctx.get('settings');
     const webServer = sctx.get('webServer');
-    const routes = createRouteHandlers({ llm, settings, credentials, getConnection, version });
+    const siteEntry = createSiteEntry(resolveDataDir());
+    const routes = createRouteHandlers({ llm, settings, credentials, getConnection, version, siteEntry });
     for (const route of routes) {
       sctx.effect(() => webServer.register(route), 'dsh-model-test: route ' + route.path);
+    }
+    if (typeof sctx.effect === 'function') {
+      sctx.effect(() => () => { try { siteEntry.dispose(); } catch (error) {} }, 'dsh-model-test: site cache');
     }
   });
 }

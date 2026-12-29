@@ -10,11 +10,14 @@ const source = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8');
 
 function loadClient(extra) {
   let definition;
+  const extraWindow = extra && extra.window ? extra.window : {};
+  const mergedExtra = Object.assign({}, extra || {});
+  delete mergedExtra.window;
   const sandbox = Object.assign({
-    window: { __ModuleLoader__: { load(def) { definition = def; } } },
     location: { href: 'https://www.aiapipk.com/detect/' },
     URL, console
-  }, extra || {});
+  }, mergedExtra);
+  sandbox.window = Object.assign({ __ModuleLoader__: { load(def) { definition = def; } } }, extraWindow);
   sandbox.globalThis = sandbox;
   vm.runInNewContext(source, sandbox, { filename: 'client.js' });
   assert.equal(definition.id, 'dsh-model-test');
@@ -155,4 +158,69 @@ test('site history helper restores only when the site has no key, and respects a
   map.set('aiapipk_model_detect_history_v1', '[]');
   assert.equal(api.__test.dmtRestoreSiteHistory(backup), false);
   assert.equal(api.__test.dmtReadSiteHistory(), '[]');
+});
+
+test('controller hides the overlay on leave and loads the cached site entry', async () => {
+  let holder = null;
+  let webview = null;
+  function makeEl(tag) {
+    return {
+      tagName: tag, style: {}, attrs: {}, listeners: {}, isConnected: false, removed: false, loaded: null,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
+      appendChild(child) { this.children = this.children || []; this.children.push(child); child.isConnected = true; },
+      remove() { this.removed = true; this.isConnected = false; },
+      loadURL(u) { this.loaded = u; return Promise.resolve(); },
+      getURL() { return this.loaded || 'about:blank'; },
+      executeJavaScript() { return Promise.resolve(null); }
+    };
+  }
+  const body = { children: [], appendChild(el) { el.isConnected = true; this.children.push(el); } };
+  const document = { body, createElement(tag) { const el = makeEl(tag); if (tag === 'div') holder = el; if (tag === 'webview') webview = el; return el; } };
+  const released = [];
+  const dshDesktop = { protocolVersion: 1, browser: {
+    async acquire() { return { lease: 'lease-1', partition: 'persist:test' }; },
+    async release(id) { released.push(id); }
+  } };
+  const fetchCalls = [];
+  const fetch = async (url) => {
+    fetchCalls.push(url);
+    return { ok: true, status: 200, json: async () => ({ ok: true, url: 'http://127.0.0.1:57321/detect/?__dmt=testtoken', mode: 'cached' }) };
+  };
+  const { api } = loadClient({
+    document,
+    window: { addEventListener() {}, removeEventListener() {} },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    fetch,
+    dshDesktop
+  });
+  const ctl = api.__test.createController();
+  const anchor = { isConnected: true, offsetParent: {}, getBoundingClientRect: () => ({ left: 20, top: 30, width: 600, height: 400 }) };
+  try {
+    ctl.attachAnchor(anchor);
+    for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
+    assert.ok(holder, 'holder created');
+    assert.ok(webview, 'webview created');
+    assert.equal(fetchCalls[0], '/api/dsh-model-test/site-entry');
+    assert.equal(holder.style.display, 'flex');
+    assert.equal(holder.style.opacity, '1');
+    (webview.listeners['dom-ready'] || []).forEach((fn) => fn());
+    assert.equal(webview.loaded, 'http://127.0.0.1:57321/detect/?__dmt=testtoken');
+
+    // Switching away while the guest is still loading must hide the fixed holder immediately.
+    ctl.detachAnchor(anchor);
+    assert.equal(holder.style.display, 'none');
+    assert.equal(holder.style.opacity, '0');
+    assert.equal(holder.style.visibility, 'hidden');
+    assert.equal(holder.style.width, '0px');
+    assert.equal(holder.style.height, '0px');
+    for (let i = 0; i < 3; i += 1) await new Promise((r) => setImmediate(r));
+    assert.equal(webview.removed, true);
+    assert.deepEqual(released, ['lease-1']);
+  } finally {
+    ctl.dispose();
+  }
 });
