@@ -132,6 +132,116 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /* Capture the site's own rendered result panel together with its stylesheet.
+       Runs inside the guest page; the result is stored in the local archive and
+       rendered later in a script-disabled iframe so archived reports keep the
+       site's original look. */
+    async function dmtCaptureReport() {
+      try {
+        var doc = document;
+        var formInput = doc.querySelector('#detect-address') || doc.querySelector('#detect-model-input');
+        function textOf(el) { return el && el.textContent ? String(el.textContent) : ''; }
+        var nodes = doc.querySelectorAll('div');
+        var candidates = [];
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          if (formInput && el.contains(formInput)) continue;
+          var txt = textOf(el);
+          if (txt.length < 30 || txt.length > 250000) continue;
+          if (!/(^|\s)space-y-4(\s|$)/.test(String(el.className || ''))) continue;
+          if (/填写要检测的接口/.test(txt)) continue;
+          if (!/项检查|已完成|综合结论|识别结果|需要留意|同题画图|模型验真|Token\s*账单|最像/.test(txt)) continue;
+          var score = txt.length;
+          if (/本浏览器最近检测记录/.test(txt)) score -= 50000;
+          if (/同题画图/.test(txt)) score += 5000;
+          if (/识别结果不够确定|综合结论/.test(txt)) score += 3000;
+          candidates.push({ el: el, score: score });
+        }
+        candidates.sort(function(a, b) { return b.score - a.score; });
+        var root = candidates.length ? candidates[0].el : null;
+        var fallback = false;
+        if (!root) {
+          var all = doc.querySelectorAll('section, main, div');
+          var best = null;
+          var bestLen = 0;
+          for (var j = 0; j < all.length; j++) {
+            var e2 = all[j];
+            if (formInput && e2.contains(formInput)) continue;
+            var t2 = textOf(e2);
+            if (t2.length < 60 || t2.length > 200000) continue;
+            if (!/项检查|识别结果|同题画图|需要留意|综合结论/.test(t2)) continue;
+            if (/本浏览器最近检测记录/.test(t2) && t2.length > 30000) continue;
+            if (t2.length > bestLen) { best = e2; bestLen = t2.length; }
+          }
+          root = best;
+        }
+        if (!root) {
+          root = doc.querySelector('main') || doc.getElementById('root') || doc.body;
+          fallback = true;
+        }
+        var clone = root.cloneNode(true);
+        var bad = clone.querySelectorAll('script, noscript, iframe, object, embed, input[type="password"], textarea');
+        for (var k = 0; k < bad.length; k++) { if (bad[k].parentNode) bad[k].parentNode.removeChild(bad[k]); }
+        var inputs = clone.querySelectorAll('input');
+        for (var m = 0; m < inputs.length; m++) inputs[m].removeAttribute('value');
+        var withAttrs = clone.querySelectorAll('*');
+        for (var n = 0; n < withAttrs.length; n++) {
+          var attrs = withAttrs[n].attributes || [];
+          for (var a = attrs.length - 1; a >= 0; a--) {
+            var nm = attrs[a].name || '';
+            var val = String(attrs[a].value || '');
+            if (/^on/i.test(nm)) withAttrs[n].removeAttribute(nm);
+            else if ((nm === 'href' || nm === 'src' || nm === 'xlink:href') && /^\s*javascript:/i.test(val)) withAttrs[n].removeAttribute(nm);
+          }
+        }
+        var cssParts = [];
+        var styles = doc.querySelectorAll('style');
+        for (var sIdx = 0; sIdx < styles.length; sIdx++) {
+          if (styles[sIdx].textContent) cssParts.push(styles[sIdx].textContent);
+        }
+        var links = Array.prototype.slice.call(doc.querySelectorAll('link[rel~="stylesheet"]'));
+        for (var l = 0; l < links.length; l++) {
+          var href = links[l].href;
+          if (!href) continue;
+          try {
+            var res = await fetch(href, { credentials: 'omit' });
+            if (res.ok) {
+              var sheetText = await res.text();
+              if (sheetText) cssParts.push(sheetText);
+            }
+          } catch (e) {}
+        }
+        var css = cssParts.join('\n').replace(/<\/style/gi, '<\\/style');
+        var html = clone.outerHTML || '';
+        if (!html) return { ok: false, error: 'empty-report-html' };
+        if (html.length > 2000000) return { ok: false, error: 'report-html-too-large', length: html.length };
+        if (css.length > 3000000) return { ok: false, error: 'report-css-too-large', length: css.length };
+        return {
+          ok: true,
+          fallback: fallback,
+          capturedAt: new Date().toISOString(),
+          title: doc.title || 'AIAPIPK 检测报告',
+          url: location.href,
+          html: html,
+          css: css,
+          text: textOf(clone).replace(/\s+/g, ' ').trim().slice(0, 4000),
+          htmlLength: html.length,
+          cssLength: css.length
+        };
+      } catch (e) {
+        return { ok: false, error: String(e && e.message || e) };
+      }
+    }
+
+    function buildStyledDoc(styled) {
+      var css = String(styled && styled.css || '').replace(/<\/style/gi, '<\\/style');
+      var html = String(styled && styled.html || '')
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+        .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>/gi, '');
+      var csp = "default-src 'none'; img-src https://www.aiapipk.com data: blob:; style-src 'unsafe-inline'; font-src https://www.aiapipk.com data:;";
+      return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp + '"><base href="https://www.aiapipk.com/"><style>' + css + '</style><style>html,body{margin:0;padding:0;background:#f8fafc}body{padding:16px}a{pointer-events:none}</style></head><body><div id="dmt-styled-root">' + html + '</div></body></html>';
+    }
+
     /* ---- pure helpers ---- */
     function msgOf(error) {
       if (!error) return '未知错误';
@@ -263,27 +373,41 @@ window.__ModuleLoader__.load({
       '.dmt-count{font-size:11px;line-height:16px;min-width:18px;padding:0 5px;border-radius:999px;background:rgba(100,116,139,.14);color:inherit;text-align:center}',
       '.dmt-stage{position:relative;flex:1 1 auto;min-height:0;display:flex}',
       '.dmt-anchor{position:relative;flex:1 1 auto;min-width:0;min-height:0;width:100%;height:100%;background:var(--dsw-alias-bg-base,#fff)}',
-      '.dmt-drawer{position:absolute;top:0;right:0;bottom:0;width:min(760px,96%);z-index:40;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);border-left:1px solid var(--dsw-alias-border-l2,#e2e8f0);box-shadow:-16px 0 42px rgba(15,23,42,.14)}',
-      '.dmt-drawer-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--dsw-alias-border-l2,#e2e8f0);flex:0 0 auto}',
-      '.dmt-drawer-title{font-size:15px;font-weight:650;color:var(--dsw-alias-label-primary,#0f172a)}',
-      '.dmt-drawer-sub{font-size:12px;color:var(--dsw-alias-label-secondary,#64748b);margin-top:2px;line-height:1.5}',
-      '.dmt-drawer-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 16px 20px}',
-      '.dmt-arch-item{border:1px solid var(--dsw-alias-border-l2,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px;background:var(--dsw-alias-bg-layer-1,#fff);display:flex;gap:11px;align-items:flex-start}',
-      '.dmt-arch-item.clickable{cursor:pointer}.dmt-arch-item.clickable:hover{border-color:var(--dsw-alias-brand-primary,#a5b4fc)}',
+      '.dmt-drawer{position:absolute;top:0;right:0;bottom:0;width:min(1040px,98%);z-index:40;display:flex;flex-direction:column;background:#f8fafc;border-left:1px solid #e2e8f0;box-shadow:-16px 0 42px rgba(15,23,42,.14)}',
+      '.dmt-drawer-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid #e2e8f0;background:#fff;flex:0 0 auto}',
+      '.dmt-drawer-title{font-size:15px;font-weight:700;color:#0f172a}',
+      '.dmt-drawer-sub{font-size:12px;color:#64748b;margin-top:2px;line-height:1.5}',
+      '.dmt-drawer-body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px 18px 22px}',
+      '.dmt-arch-item{border:1px solid #e2e8f0;border-radius:16px;padding:14px 16px;margin-bottom:12px;background:#fff;display:flex;gap:12px;align-items:flex-start;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:border-color .15s,box-shadow .15s,background .15s}',
+      '.dmt-arch-item.clickable{cursor:pointer}.dmt-arch-item.clickable:hover{border-color:#c7d2fe;box-shadow:0 4px 14px rgba(15,23,42,.06)}',
       '.dmt-arch-check{margin-top:3px;width:15px;height:15px;accent-color:var(--dsw-alias-brand-primary,#4f46e5);flex:0 0 auto;cursor:pointer}',
       '.dmt-arch-main{flex:1 1 auto;min-width:0}',
       '.dmt-arch-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.dmt-arch-badges{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}',
+      '.dmt-mode-badge{display:inline-flex;align-items:center;border-radius:6px;padding:2px 7px;font-size:10.5px;line-height:16px;font-weight:700;white-space:nowrap;background:#f1f5f9;color:#475569}',
+      '.dmt-mode-badge.suite{background:#0f172a;color:#fff}.dmt-mode-badge.iq{background:#e0e7ff;color:#4338ca}.dmt-mode-badge.fingerprint{background:#d1fae5;color:#047857}.dmt-mode-badge.signature{background:#ede9fe;color:#6d28d9}',
+      '.dmt-arch-endpoint{font-size:14px;font-weight:700;color:#0f172a;overflow-wrap:anywhere}',
+      '.dmt-arch-modeltag{font-size:12.5px;color:#64748b;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}',
+      '.dmt-arch-styled{font-size:10.5px;line-height:16px;padding:1px 6px;border-radius:6px;background:#f1f5f9;color:#64748b;border:1px solid #e2e8f0;white-space:nowrap}',
       '.dmt-arch-model{font-size:13px;font-weight:650;color:var(--dsw-alias-label-primary,#0f172a);overflow-wrap:anywhere}',
-      '.dmt-arch-time{font-size:11.5px;color:var(--dsw-alias-label-tertiary,#94a3b8);white-space:nowrap}',
-      '.dmt-arch-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:6px;font-size:12px;color:var(--dsw-alias-label-secondary,#64748b)}',
-      '.dmt-pill{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:2px 8px;font-size:11.5px;line-height:18px;background:#f1f5f9;color:#475569;white-space:nowrap}',
+      '.dmt-arch-time{font-size:11.5px;color:#94a3b8;white-space:nowrap}',
+      '.dmt-arch-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:12px;color:#64748b}',
+      '.dmt-arch-verdict{font-size:12px;font-weight:600;line-height:1.5;color:#475569}.dmt-arch-verdict.pass{color:#16a34a}.dmt-arch-verdict.warn{color:#b45309}.dmt-arch-verdict.fail{color:#dc2626}.dmt-arch-verdict.info{color:#4338ca}',
+      '.dmt-pill{display:inline-flex;align-items:center;gap:4px;border-radius:6px;padding:2px 8px;font-size:11.5px;line-height:18px;background:#f1f5f9;color:#475569;white-space:nowrap}',
       '.dmt-pill.pass{background:#dcfce7;color:#15803d}.dmt-pill.warn{background:#fef3c7;color:#b45309}.dmt-pill.fail{background:#ffe4e6;color:#be123c}.dmt-pill.info{background:#e0e7ff;color:#4338ca}',
-      '.dmt-arch-summary{font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#475569);margin-top:7px;overflow-wrap:anywhere}',
-      '.dmt-arch-metrics{display:flex;gap:12px;flex-wrap:wrap;margin-top:7px;font-size:11.5px;color:var(--dsw-alias-label-tertiary,#94a3b8)}',
-      '.dmt-drawer-foot{display:flex;align-items:center;gap:8px;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--dsw-alias-border-l2,#e2e8f0);flex:0 0 auto;flex-wrap:wrap}',
+      '.dmt-arch-summary{font-size:12px;line-height:1.6;color:#64748b;margin-top:6px;overflow-wrap:anywhere}',
+      '.dmt-arch-metrics{display:flex;gap:12px;flex-wrap:wrap;margin-top:6px;font-size:11.5px;color:#94a3b8}',
+      '.dmt-drawer-foot{display:flex;align-items:center;gap:8px;justify-content:flex-end;padding:10px 18px;border-top:1px solid #e2e8f0;background:#fff;flex:0 0 auto;flex-wrap:wrap}',
+      '.dmt-stylebar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}',
+      '.dmt-style-tabs{display:inline-flex;gap:4px;padding:3px;border-radius:10px;background:#e2e8f0}',
+      '.dmt-style-tab{height:28px;padding:0 11px;border:0;border-radius:8px;background:transparent;color:#475569;font-size:12px;font-weight:600;cursor:pointer}',
+      '.dmt-style-tab.on{background:#fff;color:#0f172a;box-shadow:0 1px 2px rgba(15,23,42,.08)}',
+      '.dmt-styled-wrap{background:#f8fafc;border-radius:16px;overflow:hidden}',
+      '.dmt-styled-frame{display:block;width:100%;height:calc(100vh - 250px);min-height:560px;border:0;border-radius:16px;background:#f8fafc}',
+      '.dmt-style-hint{font-size:11.5px;color:#94a3b8;margin-bottom:10px;line-height:1.6}',
       '.dmt-empty{text-align:center;color:var(--dsw-alias-label-tertiary,#94a3b8);font-size:13px;padding:40px 16px;line-height:1.8}',
       '.dmt-error{color:#be123c;font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}',
-      '.dmt-detail-card{border:1px solid var(--dsw-alias-border-l2,#e2e8f0);border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--dsw-alias-bg-layer-1,#fff)}',
+      '.dmt-detail-card{border:1px solid #e2e8f0;border-radius:16px;padding:14px 16px;margin-bottom:12px;background:#fff;box-shadow:0 1px 2px rgba(15,23,42,.04)}',
       '.dmt-detail-title{font-size:11.5px;font-weight:650;color:var(--dsw-alias-label-tertiary,#64748b);letter-spacing:.03em;margin-bottom:8px}',
       '.dmt-kv{display:grid;grid-template-columns:minmax(88px,auto) 1fr;gap:5px 12px;font-size:12.5px;line-height:1.6;margin:0}',
       '.dmt-kv dt{color:var(--dsw-alias-label-tertiary,#94a3b8)}.dmt-kv dd{margin:0;color:var(--dsw-alias-label-primary,#0f172a);overflow-wrap:anywhere}',
@@ -416,12 +540,12 @@ window.__ModuleLoader__.load({
       }
       function onHidden() {
         if (!webview) return;
-        if (detectionRunning()) {
-          hideHolderKeepAlive();
-          setState({ keepAlive: true, notice: '检测进行中，页面已在后台保留；完成后会自动存档并释放', noticeKind: 'info' });
-        } else {
-          releaseGuest('切走释放');
-        }
+        // Keep the guest alive while the plugin stays loaded: the site stores its
+        // recent browser records (and pending job handles) in this page, so
+        // destroying it on tab switches would wipe those records. The guest is
+        // released only when the plugin is disabled/unloaded or a reload is requested.
+        hideHolderKeepAlive();
+        setState({ keepAlive: true, notice: detectionRunning() ? '检测进行中，页面已在后台保留' : '检测页已在后台保留，网站记录不会因切换页面丢失', noticeKind: 'info' });
       }
       function syncBounds() {
         if (disposed) return;
@@ -578,6 +702,20 @@ window.__ModuleLoader__.load({
         } catch (e) { return false; }
       }
 
+      async function captureStyledReport() {
+        if (!webview || !ready) return { ok: false, error: 'no-webview' };
+        try {
+          const code = '(' + dmtCaptureReport.toString() + ')()';
+          const res = await webview.executeJavaScript(code);
+          if (!res || typeof res !== 'object') return { ok: false, error: 'empty-capture' };
+          return res;
+        } catch (e) {
+          return { ok: false, error: msgOf(e) };
+        }
+      }
+
+      function sleep(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); }
+
       async function releaseGuest(reason) {
         const el = webview;
         const id = lease;
@@ -692,7 +830,24 @@ window.__ModuleLoader__.load({
           if (sel) model = { provider: sel.provider, providerName: sel.providerName, modelId: sel.modelId, modelName: sel.modelName, baseURL: sel.baseURL };
           else model = { provider: '', providerName: '', modelId: snapModelName, modelName: snapModelName, baseURL: '' };
           if (snapModelName && sel && sel.modelId !== snapModelName) model = { provider: '', providerName: '', modelId: snapModelName, modelName: snapModelName, baseURL: '' };
+          // Let the site render its result panel, then save that rendered panel
+          // together with its stylesheet so the local archive keeps the same look.
+          let styled = null;
+          let styledError = null;
+          if (webview && ready && snapshot && isTerminalStatus(snapshot.status)) {
+            for (let attempt = 0; attempt < 16; attempt++) {
+              await sleep(attempt === 0 ? 1200 : 700);
+              if (!webview || !ready) break;
+              const cap = await captureStyledReport();
+              if (cap && cap.ok && !cap.fallback) {
+                styled = { schemaVersion: 1, capturedAt: cap.capturedAt, title: cap.title, url: cap.url, html: cap.html, css: cap.css, text: cap.text, htmlLength: cap.htmlLength, cssLength: cap.cssLength };
+                break;
+              }
+              if (cap && !cap.ok) styledError = cap.error || 'capture-failed';
+            }
+          }
           const record = { schemaVersion: 1, jobId: jobId, model: model, mode: (snapshot && snapshot.mode) || modeHint, status: snapshot && snapshot.status, startedAt: snapshot && snapshot.startedAt || null, finishedAt: snapshot && snapshot.finishedAt || null, snapshot: snapshot };
+          if (styled) record.styled = styled;
           let lastError = null;
           for (let attempt = 0; attempt < 2; attempt++) {
             try {
@@ -700,7 +855,7 @@ window.__ModuleLoader__.load({
               const json = await res.json().catch(function() { return null; });
               if (!res.ok || !json || !json.ok) throw new Error((json && json.error) || ('HTTP ' + res.status));
               savedJobs.add(jobId);
-              setState({ archiveVersion: state.archiveVersion + 1, notice: '检测完成，已存档：' + (model.modelName || '未知模型'), noticeKind: 'ok' });
+              setState({ archiveVersion: state.archiveVersion + 1, notice: '检测完成，已存档' + (styled ? '（含官网原样样式）' : '') + '：' + (model.modelName || '未知模型') + (!styled && styledError ? '；样式捕获失败：' + styledError : ''), noticeKind: 'ok' });
               return;
             } catch (e) {
               lastError = e;
@@ -760,9 +915,6 @@ window.__ModuleLoader__.load({
             }
           }
         }
-        if (!panelVisible && webview && jobs.size === 0 && !(pendingStartAt && Date.now() - pendingStartAt < 60000)) {
-          await releaseGuest('检测结束');
-        }
       }
 
       async function tick() {
@@ -783,10 +935,6 @@ window.__ModuleLoader__.load({
           /* navigation in progress */
         } finally {
           polling = false;
-        }
-        if (!disposed && webview && !panelVisible && !detectionRunning()) {
-          const hasTerminal = Array.from(jobs.values()).some(function(j) { return isTerminalStatus(j.status); });
-          if (!hasTerminal) await releaseGuest('释放页面');
         }
       }
 
@@ -831,6 +979,7 @@ window.__ModuleLoader__.load({
       const [archivesDir, setArchivesDir] = React.useState('');
       const [drawerOpen, setDrawerOpen] = React.useState(false);
       const [detail, setDetail] = React.useState(null);
+      const [detailView, setDetailView] = React.useState('styled');
       const [detailLoading, setDetailLoading] = React.useState(false);
       const [compareIds, setCompareIds] = React.useState([]);
       const [compareOpen, setCompareOpen] = React.useState(false);
@@ -888,6 +1037,7 @@ window.__ModuleLoader__.load({
           const json = await res.json().catch(function() { return null; });
           if (!res.ok || !json || !json.ok) throw new Error((json && json.error) || ('HTTP ' + res.status));
           setDetail(json.archive);
+          setDetailView(json.archive && json.archive.styled && json.archive.styled.html ? 'styled' : 'data');
         } catch (e) {
           setArchivesNotice('读取存档详情失败：' + msgOf(e));
         } finally {
@@ -922,7 +1072,7 @@ window.__ModuleLoader__.load({
         statusText = statusLabel(ctl.activeJob.status) + (typeof ctl.activeJob.progressPercent === 'number' ? ' ' + ctl.activeJob.progressPercent + '%' : '') + (ctl.keepAlive ? ' · 后台保留中' : '');
       } else if (ctl.notice) { dotClass = ctl.noticeKind === 'error' ? 'error' : ctl.noticeKind === 'ok' ? 'ready' : 'info'; statusText = ctl.notice; }
       else if (ctl.applying) { dotClass = 'loading'; statusText = '正在读取本机模型配置…'; }
-      else if (ctl.keepAlive) { dotClass = 'active'; statusText = '检测进行中，页面后台保留'; }
+      else if (ctl.keepAlive) { dotClass = 'info'; statusText = '检测页后台保留，网站记录不会因切换页面丢失'; }
       else if (ctl.status === 'loading') { dotClass = 'loading'; statusText = '正在加载检测页…'; }
       else if (ctl.status === 'ready') { dotClass = 'ready'; statusText = '已连接检测页'; }
 
@@ -957,7 +1107,8 @@ window.__ModuleLoader__.load({
         const suite = snap.suite || null;
         const summary = detail.summary || {};
         const metrics = summary.metrics || {};
-        drawerContent = h('div', null,
+        const styled = detail.styled && detail.styled.html ? detail.styled : null;
+        const structured = h('div', null,
           h('div', { className: 'dmt-detail-card' },
             h('div', { className: 'dmt-detail-title' }, '基本信息'),
             h('dl', { className: 'dmt-kv' },
@@ -1009,6 +1160,20 @@ window.__ModuleLoader__.load({
             )
           )
         );
+        drawerContent = h('div', null,
+          styled ? h('div', { className: 'dmt-stylebar' },
+            h('div', { className: 'dmt-style-hint', style: { marginBottom: 0 } }, '官网原样报告：已保存检测页当时的界面与样式'),
+            h('div', { className: 'dmt-style-tabs' },
+              h('button', { type: 'button', className: 'dmt-style-tab' + (detailView !== 'data' ? ' on' : ''), onClick: function() { setDetailView('styled'); } }, '官网样式'),
+              h('button', { type: 'button', className: 'dmt-style-tab' + (detailView === 'data' ? ' on' : ''), onClick: function() { setDetailView('data'); } }, '结构化数据')
+            )
+          ) : h('div', { className: 'dmt-style-hint' }, '此存档未包含官网页面样式，以下为结构化数据。'),
+          styled && detailView !== 'data'
+            ? h('div', { className: 'dmt-styled-wrap' },
+                h('iframe', { className: 'dmt-styled-frame', title: '官网原样检测报告', sandbox: '', srcDoc: buildStyledDoc(styled) })
+              )
+            : structured
+        );
       } else {
         let listBody;
         if (archivesLoading && archives.length === 0) listBody = h('div', { className: 'dmt-empty' }, '正在读取存档…');
@@ -1024,19 +1189,24 @@ window.__ModuleLoader__.load({
               h('input', { type: 'checkbox', className: 'dmt-arch-check', 'aria-label': '选择用于对比', checked: checked, onClick: function(e) { e.stopPropagation(); }, onChange: function(e) { toggleCompare(a.id, e.target.checked); } }),
               h('div', { className: 'dmt-arch-main' },
                 h('div', { className: 'dmt-arch-top' },
-                  h('div', { className: 'dmt-arch-model' }, modelLabel(a.model)),
+                  h('div', { className: 'dmt-arch-badges' },
+                    h('span', { className: 'dmt-mode-badge ' + String(a.mode || '') }, modeLabel(a.mode)),
+                    h('span', { className: 'dmt-arch-endpoint' }, (a.model && a.model.endpointHost) || '—'),
+                    h('span', { className: 'dmt-arch-modeltag' }, (a.model && (a.model.modelId || a.model.modelName)) || '未知模型')
+                  ),
                   h('div', { className: 'dmt-arch-time' }, formatTime(a.savedAt))
                 ),
                 h('div', { className: 'dmt-arch-meta' },
-                  h('span', { className: 'dmt-pill ' + verdictClass(a) }, verdictText(a)),
-                  h('span', null, modeLabel(a.mode)),
-                  typeof sm.checksTotal === 'number' ? h('span', null, '完成 ' + fmtChecks(sm)) : null
+                  h('span', { className: 'dmt-arch-verdict ' + verdictClass(a) }, verdictText(a)),
+                  typeof sm.checksTotal === 'number' ? h('span', null, '完成 ' + fmtChecks(sm) + ' 项检查') : null,
+                  a.hasStyled ? h('span', { className: 'dmt-arch-styled' }, '含官网样式') : null
                 ),
                 sm.verdictSummary ? h('div', { className: 'dmt-arch-summary' }, sm.verdictSummary) : null,
                 h('div', { className: 'dmt-arch-metrics' },
                   typeof mm.avgTtftMs === 'number' ? h('span', null, '首字 ' + fmtDuration(mm.avgTtftMs)) : null,
                   typeof mm.avgTps === 'number' ? h('span', null, fmtTps(mm.avgTps)) : null,
-                  typeof mm.totalDurationMs === 'number' ? h('span', null, '总耗时 ' + fmtDuration(mm.totalDurationMs)) : null
+                  typeof mm.totalDurationMs === 'number' ? h('span', null, '总耗时 ' + fmtDuration(mm.totalDurationMs)) : null,
+                  typeof mm.maxOutputTokenRatio === 'number' ? h('span', null, '账单比 ' + fmtRatio(mm.maxOutputTokenRatio)) : null
                 )
               )
             );
@@ -1141,6 +1311,8 @@ window.__ModuleLoader__.load({
       __test: {
         dmtInstallHook: dmtInstallHook,
         dmtFillForm: dmtFillForm,
+        dmtCaptureReport: dmtCaptureReport,
+        buildStyledDoc: buildStyledDoc,
         buildCompareRows: buildCompareRows,
         modeLabel: modeLabel,
         formatTime: formatTime,

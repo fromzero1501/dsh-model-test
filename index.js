@@ -4,11 +4,14 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 
 export const name = 'dsh-model-test';
-export const version = '0.1.0';
+export const version = '0.2.0';
 
 const ROUTE_PREFIX = '/api/dsh-model-test';
 const HEALTH_PATH = '/dsh-model-test/health';
 const MAX_JSON_BODY = 2 * 1024 * 1024;
+const MAX_ARCHIVE_BODY = 6 * 1024 * 1024;
+const MAX_STYLED_HTML = 2 * 1000 * 1000;
+const MAX_STYLED_CSS = 3 * 1000 * 1000;
 const SENSITIVE_KEY = /^(?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|secret|x-detect-token|x-api-key|accessToken)$/i;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,120}$/;
 
@@ -154,6 +157,28 @@ function normalizeModel(model, snapshot) {
   };
 }
 
+export function normalizeStyled(styled) {
+  if (!styled || typeof styled !== 'object') return null;
+  const rawHtml = typeof styled.html === 'string' ? styled.html : '';
+  const rawCss = typeof styled.css === 'string' ? styled.css : '';
+  if (!rawHtml.trim() || !rawCss.trim()) return null;
+  if (rawHtml.length > MAX_STYLED_HTML || rawCss.length > MAX_STYLED_CSS) return null;
+  const html = rawHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '').replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>/gi, '');
+  if (!html.trim()) return null;
+  const css = rawCss.replace(/<\/style/gi, '<\\/style');
+  return {
+    schemaVersion: 1,
+    capturedAt: asString(styled.capturedAt, 60) || new Date().toISOString(),
+    title: asString(styled.title, 200),
+    url: asString(styled.url, 800),
+    html,
+    css,
+    text: asString(styled.text, 20000),
+    htmlLength: html.length,
+    cssLength: css.length
+  };
+}
+
 export function createArchiveStore(baseDir = resolveDataDir()) {
   const dir = path.join(baseDir, 'archives');
   function ensureDir() { fs.mkdirSync(dir, { recursive: true }); }
@@ -170,6 +195,7 @@ export function createArchiveStore(baseDir = resolveDataDir()) {
       startedAt: rec.startedAt || null,
       finishedAt: rec.finishedAt || null,
       summary: rec.summary || {},
+      hasStyled: Boolean(rec.styled && rec.styled.html),
       size: JSON.stringify(rec).length
     };
   }
@@ -199,8 +225,21 @@ export function createArchiveStore(baseDir = resolveDataDir()) {
     const id = SAFE_ID.test(rawJobId) ? rawJobId : crypto.randomUUID();
     ensureDir();
     const file = path.join(dir, id + '.json');
-    if (fs.existsSync(file)) { const existing = read(id); return { ok: true, id, duplicate: true, savedAt: existing && existing.savedAt }; }
     const snapshot = sanitizeValue(record.snapshot);
+    const styled = normalizeStyled(record.styled);
+    if (record.styled && !styled) { const err = new Error('styled report is invalid or too large'); err.code = 'INVALID_STYLED'; throw err; }
+    if (fs.existsSync(file)) {
+      const existing = read(id);
+      let updatedStyled = false;
+      if (existing && styled && !existing.styled) {
+        existing.styled = styled;
+        const tmpExisting = file + '.' + crypto.randomUUID() + '.tmp';
+        fs.writeFileSync(tmpExisting, JSON.stringify(existing, null, 2), 'utf8');
+        fs.renameSync(tmpExisting, file);
+        updatedStyled = true;
+      }
+      return { ok: true, id, duplicate: true, savedAt: existing && existing.savedAt, updatedStyled, hasStyled: Boolean((existing && existing.styled && existing.styled.html) || styled) };
+    }
     const out = {
       schemaVersion: 1,
       id,
@@ -214,12 +253,13 @@ export function createArchiveStore(baseDir = resolveDataDir()) {
       startedAt: asString(snapshot.startedAt || record.startedAt || '', 60) || null,
       finishedAt: asString(snapshot.finishedAt || record.finishedAt || '', 60) || null,
       summary: summarizeSnapshot(snapshot),
-      snapshot
+      snapshot,
+      ...(styled ? { styled } : {})
     };
     const tmp = file + '.' + crypto.randomUUID() + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(out, null, 2), 'utf8');
     fs.renameSync(tmp, file);
-    return { ok: true, id, duplicate: false, savedAt: out.savedAt, summary: out.summary, model: out.model };
+    return { ok: true, id, duplicate: false, savedAt: out.savedAt, summary: out.summary, model: out.model, hasStyled: Boolean(styled) };
   }
   return { dir, list, read, save };
 }
@@ -368,7 +408,7 @@ export function createRouteHandlers(deps) {
       return;
     }
     if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
-    let body; try { body = await readJsonBody(req, MAX_JSON_BODY); } catch (error) { writeJson(res, 400, { ok: false, error: '请求格式无效', code: error && error.code || 'BAD_BODY' }); return; }
+    let body; try { body = await readJsonBody(req, MAX_ARCHIVE_BODY); } catch (error) { writeJson(res, 400, { ok: false, error: '请求格式无效', code: error && error.code || 'BAD_BODY' }); return; }
     try { const result = store.save(body && body.archive ? body.archive : body); writeJson(res, 200, result); }
     catch (error) { writeJson(res, 400, { ok: false, error: '存档写入失败', code: error && error.code || 'ARCHIVE_FAILED' }); }
   } });

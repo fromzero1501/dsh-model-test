@@ -127,3 +127,16 @@ test('fill helper writes React-compatible values into the detect form', () => {
   sandbox.document = { querySelector() { return null; } };
   assert.equal(api.__test.dmtFillForm({}).reason, 'form-not-ready');
 });
+
+
+test('styled archive document is script-free and keeps the site stylesheet', () => {
+  const { api } = loadClient();
+  assert.equal(typeof api.__test.dmtCaptureReport, 'function');
+  const doc = api.__test.buildStyledDoc({ html: '<div class="space-y-4 rounded-2xl bg-amber-50"><script>alert(1)</script><span>有疑点</span></div>', css: '.rounded-2xl{border-radius:1rem}.bg-amber-50{background:#fffbeb}</style><script>x</script>' });
+  assert.equal(doc.includes('Content-Security-Policy'), true);
+  assert.equal(doc.includes('<script>alert(1)'), false);
+  assert.equal(doc.includes('rounded-2xl'), true);
+  assert.equal(doc.includes('border-radius:1rem'), true);
+  assert.equal(doc.includes('<base href="https://www.aiapipk.com/">'), true);
+  assert.equal(doc.includes('</style><script>x</script>'), false);
+});

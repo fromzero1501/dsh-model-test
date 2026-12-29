@@ -47,6 +47,8 @@ const fakeReact = { createElement() { return null; }, useState() {}, useEffect()
 const api = definition.factory((name) => { if (name === 'react') return fakeReact; throw new Error('unexpected require: ' + name); });
 const installHookSrc = api.__test.dmtInstallHook.toString();
 const fillFormSrc = api.__test.dmtFillForm.toString();
+const captureReportSrc = api.__test.dmtCaptureReport.toString();
+const buildStyledDoc = api.__test.buildStyledDoc;
 
 const pwMod = await import(pathToFileURL(path.join(profileNm, 'playwright-core', 'index.js')).href);
 const { chromium } = pwMod.default || pwMod;
@@ -109,9 +111,49 @@ try {
   if (!terminal) throw new Error('detection did not reach a terminal snapshot before timeout; jobId=' + jobId);
   if (!jobId) jobId = String(terminal.jobId || '');
   if (!jobId) throw new Error('terminal snapshot has no jobId');
+  // Wait for the site to render its own result panel, then capture it with its stylesheet.
+  let styled = null;
+  let captureError = '';
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await page.waitForTimeout(attempt === 0 ? 1200 : 700);
+    const cap = await page.evaluate('(' + captureReportSrc + ')()');
+    if (cap && cap.ok && !cap.fallback) { styled = cap; break; }
+    captureError = (cap && cap.error) || (cap && cap.fallback ? 'no-result-panel' : 'empty-capture');
+    out.captureAttempts = attempt + 1;
+  }
+  if (!styled) throw new Error('site-styled report capture failed: ' + captureError);
+  out.capture = { attempts: out.captureAttempts || 1, htmlLength: styled.htmlLength, cssLength: styled.cssLength, title: styled.title, fallback: styled.fallback === true };
+  const styledRecord = { schemaVersion: 1, capturedAt: styled.capturedAt, title: styled.title, url: styled.url, html: styled.html, css: styled.css, text: styled.text };
   const store = createArchiveStore(dataDir);
-  const saved = store.save({ jobId: jobId, model: { provider, providerName: provider, modelId: modelName, modelName: modelName, baseURL: baseUrl }, snapshot: terminal });
+  const saved = store.save({ jobId: jobId, model: { provider, providerName: provider, modelId: modelName, modelName: modelName, baseURL: baseUrl }, snapshot: terminal, styled: styledRecord });
   const record = store.read(saved.id);
+  if (!record.styled || !record.styled.html || !record.styled.css) throw new Error('styled report was not saved in the archive');
+  // Render the archived snapshot offline (no scripts) and verify the site stylesheet actually applies.
+  const renderPage = await context.newPage();
+  await renderPage.setContent(buildStyledDoc(record.styled), { waitUntil: 'load', timeout: 30000 });
+  await renderPage.waitForTimeout(500);
+  const styledRender = await renderPage.evaluate(() => {
+    const panel = document.querySelector('#dmt-styled-root .space-y-4') || document.querySelector('#dmt-styled-root > *');
+    const rounded = document.querySelector('#dmt-styled-root .rounded-2xl');
+    return {
+      found: Boolean(panel),
+      roundedRadius: rounded ? getComputedStyle(rounded).borderRadius : null,
+      sheets: document.styleSheets.length,
+      visibleText: (document.body.innerText || '').slice(0, 120),
+      scriptCount: document.scripts.length
+    };
+  });
+  out.styledRender = styledRender;
+  if (!styledRender.found) throw new Error('styled report rendered no result panel');
+  if (!styledRender.roundedRadius || styledRender.roundedRadius === '0px') throw new Error('site stylesheet did not apply to the styled archive');
+  try {
+    const shotDir = path.join(here, '..', '.test-tmp');
+    fs.mkdirSync(shotDir, { recursive: true });
+    const shot = path.join(shotDir, 'styled-report-preview.png');
+    await renderPage.screenshot({ path: shot, fullPage: false });
+    out.styledScreenshot = shot;
+  } catch {}
+  try { await renderPage.close(); } catch {}
   if (!record) throw new Error('archive was not readable after save');
   const blob = JSON.stringify(record);
   if (blob.includes(apiKey)) throw new Error('archive leaked the API key');
@@ -124,10 +166,11 @@ try {
     bytes: Buffer.byteLength(blob), status: record.status, mode: record.mode, model: record.model,
     savedAt: record.savedAt, startedAt: record.startedAt, finishedAt: record.finishedAt,
     summary: record.summary, snapshotTopKeys: Object.keys(record.snapshot || {}),
+    hasStyled: Boolean(record.styled), styledHtmlBytes: record.styled ? Buffer.byteLength(record.styled.html) : 0, styledCssBytes: record.styled ? Buffer.byteLength(record.styled.css) : 0,
     archiveCount: store.list().length, keyLeak: blob.includes(apiKey)
   };
   writeOut();
-  console.log('E2E_OK ' + JSON.stringify({ jobId, status: record.status, verdict: record.summary.verdict, verdictLabel: record.summary.verdictLabel, checks: [record.summary.checksCompleted, record.summary.checksTotal], metrics: record.summary.metrics, archive: path.join(store.dir, saved.id + '.json'), bytes: out.archive.bytes }));
+  console.log('E2E_OK ' + JSON.stringify({ jobId, status: record.status, verdict: record.summary.verdict, verdictLabel: record.summary.verdictLabel, checks: [record.summary.checksCompleted, record.summary.checksTotal], metrics: record.summary.metrics, hasStyled: out.archive.hasStyled, styledHtmlBytes: out.archive.styledHtmlBytes, styledCssBytes: out.archive.styledCssBytes, styledRender: out.styledRender, archive: path.join(store.dir, saved.id + '.json'), bytes: out.archive.bytes }));
 } catch (error) {
   out.error = String(error && error.stack || error);
   writeOut();

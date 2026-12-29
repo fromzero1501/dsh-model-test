@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   summarizeSnapshot, createArchiveStore, listLocalModels, resolveLocalModel,
-  createRouteHandlers, sanitizeValue, resolveDataDir
+  createRouteHandlers, sanitizeValue, resolveDataDir, normalizeStyled
 } from '../index.js';
 
 const REF = 'TEST_A6API_KEY';
@@ -190,4 +190,37 @@ test('resolveDataDir honors the test override', () => {
   process.env.DSH_MODEL_TEST_DATA_DIR = 'C:/tmp/dmt-data';
   assert.equal(resolveDataDir(), 'C:/tmp/dmt-data');
   if (old === undefined) delete process.env.DSH_MODEL_TEST_DATA_DIR; else process.env.DSH_MODEL_TEST_DATA_DIR = old;
+});
+
+
+test('styled snapshots are sanitized, stored, listed, and can upgrade an existing archive', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dmt-styled-'));
+  const store = createArchiveStore(dir);
+  const snap = sampleSnapshot();
+  const base = { jobId: 'suite_styled1', model: { provider: 'a6api-dsh', providerName: 'a6api-dsh', modelId: 'deepseek-v4.1-flash-1017', modelName: 'deepseek-v4.1-flash-1017', baseURL: 'https://api.example.test/v1' }, snapshot: snap };
+  const first = store.save(base);
+  assert.equal(first.hasStyled, false);
+  const styled = {
+    schemaVersion: 1, capturedAt: '2026-12-29T14:00:00.000Z', title: 'AIAPIPK 检测报告', url: 'https://www.aiapipk.com/detect/',
+    html: '<div class="space-y-4 rounded-2xl bg-amber-50"><script>alert(1)</script><span>有疑点</span></div>',
+    css: '.rounded-2xl{border-radius:1rem}.bg-amber-50{background:#fffbeb}</style><script>x</script>',
+    text: '有疑点'
+  };
+  const upgraded = store.save(Object.assign({}, base, { styled }));
+  assert.equal(upgraded.duplicate, true);
+  assert.equal(upgraded.updatedStyled, true);
+  assert.equal(upgraded.hasStyled, true);
+  const rec = store.read('suite_styled1');
+  assert.ok(rec.styled);
+  assert.equal(rec.styled.html.includes('<script'), false);
+  assert.equal(rec.styled.html.includes('有疑点'), true);
+  assert.equal(rec.styled.css.includes('</style>'), false);
+  assert.equal(store.list()[0].hasStyled, true);
+  assert.equal('styled' in store.list()[0], false);
+  const second = store.save({ jobId: 'suite_styled2', snapshot: snap, styled });
+  assert.equal(second.hasStyled, true);
+  assert.ok(store.read('suite_styled2').styled.css.includes('border-radius'));
+  assert.throws(() => store.save({ jobId: 'suite_big', snapshot: snap, styled: { html: '<div>' + 'x'.repeat(2000001) + '</div>', css: '.x{}' } }), /invalid|too large/i);
+  assert.equal(normalizeStyled({ html: '<script>x</script>', css: '.x{}' }), null);
+  assert.equal(normalizeStyled({ html: '<div>x</div>', css: '' }), null);
 });
