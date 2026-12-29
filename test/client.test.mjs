@@ -140,3 +140,19 @@ test('styled archive document is script-free and keeps the site stylesheet', () 
   assert.equal(doc.includes('<base href="https://www.aiapipk.com/">'), true);
   assert.equal(doc.includes('</style><script>x</script>'), false);
 });
+
+test('site history helper restores only when the site has no key, and respects a cleared list', () => {
+  const map = new Map();
+  const fakeStorage = { getItem(k) { return map.has(k) ? map.get(k) : null; }, setItem(k, v) { map.set(k, String(v)); }, removeItem(k) { map.delete(k); } };
+  const { api } = loadClient({ localStorage: fakeStorage });
+  assert.equal(api.__test.dmtReadSiteHistory(), null);
+  assert.equal(api.__test.dmtRestoreSiteHistory(''), false);
+  const backup = JSON.stringify([{ jobId: 'suite_h1', accessToken: 'tok', modelName: 'deepseek-v4.1-flash-1017' }]);
+  assert.equal(api.__test.dmtRestoreSiteHistory(backup), true);
+  assert.equal(api.__test.dmtReadSiteHistory(), backup);
+  assert.equal(api.__test.dmtRestoreSiteHistory('[]'), false);
+  assert.equal(api.__test.dmtReadSiteHistory(), backup);
+  map.set('aiapipk_model_detect_history_v1', '[]');
+  assert.equal(api.__test.dmtRestoreSiteHistory(backup), false);
+  assert.equal(api.__test.dmtReadSiteHistory(), '[]');
+});

@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     const SITE_URL = 'https://www.aiapipk.com/detect/';
     const API_BASE = '/api/dsh-model-test';
     const HOST_WORKSPACE = 'dsh-model-test:global';
+    const SITE_HISTORY_KEY = 'aiapipk_model_detect_history_v1';
     const KEEPALIVE_MAX_MS = 20 * 60 * 1000;
     const KEEPALIVE_STALE_MS = 5 * 60 * 1000;
 
@@ -130,6 +131,26 @@ window.__ModuleLoader__.load({
       } catch (e) {
         return { ok: false, reason: String(e && e.message || e) };
       }
+    }
+
+    /* The detection site keeps its "本浏览器最近检测记录" in localStorage under
+       SITE_HISTORY_KEY. Back that one entry up to the plugin's local data dir and
+       put it back when a fresh guest session has no key yet, so releasing the
+       guest on page switch behaves like closing/reopening a browser tab. */
+    function dmtReadSiteHistory() {
+      try {
+        var value = localStorage.getItem(SITE_HISTORY_KEY);
+        return value === null ? null : String(value);
+      } catch (e) { return null; }
+    }
+
+    function dmtRestoreSiteHistory(value) {
+      try {
+        if (typeof value !== 'string' || !value) return false;
+        if (localStorage.getItem(SITE_HISTORY_KEY) !== null) return false;
+        localStorage.setItem(SITE_HISTORY_KEY, value);
+        return true;
+      } catch (e) { return false; }
     }
 
     /* Capture the site's own rendered result panel together with its stylesheet.
@@ -453,6 +474,12 @@ window.__ModuleLoader__.load({
       let resolveSeq = 0;
       let applyTimer = null;
       let pendingStartAt = 0;
+      let historyChecked = false;
+      let historyRestoreAttempted = false;
+      let historySyncing = false;
+      let lastHistorySynced = null;
+      let lastHistoryReadAt = 0;
+      let releasing = null;
       const jobs = new Map();
       const savedJobs = new Set();
       const savingJobs = new Set();
@@ -540,12 +567,12 @@ window.__ModuleLoader__.load({
       }
       function onHidden() {
         if (!webview) return;
-        // Keep the guest alive while the plugin stays loaded: the site stores its
-        // recent browser records (and pending job handles) in this page, so
-        // destroying it on tab switches would wipe those records. The guest is
-        // released only when the plugin is disabled/unloaded or a reload is requested.
-        hideHolderKeepAlive();
-        setState({ keepAlive: true, notice: detectionRunning() ? '检测进行中，页面已在后台保留' : '检测页已在后台保留，网站记录不会因切换页面丢失', noticeKind: 'info' });
+        if (detectionRunning()) {
+          hideHolderKeepAlive();
+          setState({ keepAlive: true, notice: '检测进行中，页面已在后台保留；完成后会自动存档并释放', noticeKind: 'info' });
+        } else {
+          releaseGuest('切走释放').catch(function() {});
+        }
       }
       function syncBounds() {
         if (disposed) return;
@@ -716,14 +743,88 @@ window.__ModuleLoader__.load({
 
       function sleep(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); }
 
+      async function persistSiteHistory(value) {
+        if (typeof value !== 'string' || !value) return false;
+        try {
+          const res = await fetch(API_BASE + '/site-history', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: value }) });
+          return res.ok;
+        } catch (e) { return false; }
+      }
+
+      async function syncSiteHistoryFromGuest(force) {
+        if (!webview || !ready || historySyncing) return;
+        historySyncing = true;
+        try {
+          let value = null;
+          try { value = await webview.executeJavaScript('(' + dmtReadSiteHistory.toString() + ')()'); } catch (e) { value = null; }
+          if (typeof value !== 'string') return;
+          if (!force && value === lastHistorySynced) return;
+          if (await persistSiteHistory(value)) lastHistorySynced = value;
+        } finally {
+          historySyncing = false;
+        }
+      }
+
+      async function ensureHistoryReady(el) {
+        if (!el || webview !== el) return false;
+        let current = null;
+        try { current = await el.executeJavaScript('(' + dmtReadSiteHistory.toString() + ')()'); } catch (e) { current = null; }
+        if (webview !== el) return false;
+        if (typeof current === 'string') {
+          historyChecked = true;
+          lastHistorySynced = null;
+          syncSiteHistoryFromGuest(true).catch(function() {});
+          return false;
+        }
+        historyChecked = true;
+        if (historyRestoreAttempted) return false;
+        historyRestoreAttempted = true;
+        let backup = null;
+        try {
+          const res = await fetch(API_BASE + '/site-history', { headers: { accept: 'application/json' }, cache: 'no-store' });
+          const json = await res.json().catch(function() { return null; });
+          if (res.ok && json && json.ok && typeof json.value === 'string') backup = json.value;
+        } catch (e) { backup = null; }
+        if (typeof backup !== 'string' || !backup || webview !== el) return false;
+        let restored = false;
+        try { restored = Boolean(await el.executeJavaScript('(' + dmtRestoreSiteHistory.toString() + ')(' + JSON.stringify(backup) + ')')); } catch (e) { restored = false; }
+        if (!restored || webview !== el) return false;
+        historyChecked = false;
+        lastHistorySynced = backup;
+        try { el.reload(); } catch (e) { historyChecked = true; }
+        return true;
+      }
+
       async function releaseGuest(reason) {
+        if (!webview || releasing === webview) return;
         const el = webview;
+        releasing = el;
+        try {
+          if (ready) {
+            await new Promise(function(resolve) { setTimeout(resolve, 120); });
+            if (webview !== el || panelVisible) return;
+            let value = null;
+            try { value = await el.executeJavaScript('(' + dmtReadSiteHistory.toString() + ')()'); } catch (e) { value = null; }
+            if (webview !== el) return;
+            if (typeof value === 'string' && value !== lastHistorySynced) {
+              if (await persistSiteHistory(value)) lastHistorySynced = value;
+            }
+            if (webview !== el || panelVisible) return;
+          }
+        } finally {
+          if (releasing === el) releasing = null;
+        }
         const id = lease;
         const br = bridge || getBridge();
         webview = null;
         lease = null;
         ready = false;
         hookReady = false;
+        historyChecked = false;
+        historyRestoreAttempted = false;
+        historySyncing = false;
+        lastHistorySynced = null;
+        lastHistoryReadAt = 0;
         hasLoadedTarget = false;
         creating = false;
         createToken++;
@@ -749,6 +850,11 @@ window.__ModuleLoader__.load({
         bridge = b;
         creating = true;
         const token = ++createToken;
+        historyChecked = false;
+        historyRestoreAttempted = false;
+        historySyncing = false;
+        lastHistorySynced = null;
+        lastHistoryReadAt = 0;
         setState({ status: 'loading', error: null });
         let reservation;
         try {
@@ -783,13 +889,22 @@ window.__ModuleLoader__.load({
             if (webview !== el) return;
             ready = true;
             hookReady = false;
+            historyChecked = false;
             setState({ status: 'ready', error: null });
             if (panelVisible) showHolder();
-            installHook().then(function(ok) {
+            ensureHistoryReady(el).then(function(reloaded) {
+              if (webview !== el || !ready || reloaded) return;
+              historyChecked = true;
+              return installHook().then(function(ok) {
+                if (webview !== el) return;
+                hookReady = ok;
+                if (ready) reapplySelection();
+              });
+            }).catch(function() {
               if (webview !== el) return;
-              hookReady = ok;
-              if (ready) reapplySelection();
-            }).catch(function() {});
+              historyChecked = true;
+              installHook().then(function(ok) { if (webview !== el) return; hookReady = ok; if (ready) reapplySelection(); }).catch(function() {});
+            });
           });
           el.addEventListener('did-fail-load', function(ev) {
             if (webview !== el) return;
@@ -915,12 +1030,15 @@ window.__ModuleLoader__.load({
             }
           }
         }
+        if (!panelVisible && webview && jobs.size === 0 && !(pendingStartAt && Date.now() - pendingStartAt < 60000)) {
+          await releaseGuest('检测结束');
+        }
       }
 
       async function tick() {
         if (disposed || !webview || !ready) return;
         syncBounds();
-        if (!webview) return;
+        if (!webview || !ready || !historyChecked) return;
         if (!hookReady) {
           hookReady = await installHook();
           if (!hookReady || !webview) return;
@@ -935,6 +1053,13 @@ window.__ModuleLoader__.load({
           /* navigation in progress */
         } finally {
           polling = false;
+        }
+        if (!disposed && webview && ready && Date.now() - lastHistoryReadAt > 1200) {
+          lastHistoryReadAt = Date.now();
+          syncSiteHistoryFromGuest(false).catch(function() {});
+        }
+        if (!disposed && webview && !panelVisible && !detectionRunning()) {
+          await releaseGuest('释放页面');
         }
       }
 
@@ -958,6 +1083,7 @@ window.__ModuleLoader__.load({
         try { if (resizeObs) resizeObs.disconnect(); } catch (e) {}
         resizeObs = null;
         const el = webview; const id = lease; const br = bridge || getBridge();
+        try { if (el && ready) el.executeJavaScript('(' + dmtReadSiteHistory.toString() + ')()').then(function(value) { if (typeof value === 'string') persistSiteHistory(value).catch(function() {}); }).catch(function() {}); } catch (e) {}
         webview = null; lease = null;
         if (el) { try { el.remove(); } catch (e) {} }
         if (id && br && typeof br.release === 'function') { try { br.release(id).catch(function() {}); } catch (e) {} }
@@ -1311,6 +1437,8 @@ window.__ModuleLoader__.load({
       __test: {
         dmtInstallHook: dmtInstallHook,
         dmtFillForm: dmtFillForm,
+        dmtReadSiteHistory: dmtReadSiteHistory,
+        dmtRestoreSiteHistory: dmtRestoreSiteHistory,
         dmtCaptureReport: dmtCaptureReport,
         buildStyledDoc: buildStyledDoc,
         buildCompareRows: buildCompareRows,

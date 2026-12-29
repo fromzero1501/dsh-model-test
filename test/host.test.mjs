@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   summarizeSnapshot, createArchiveStore, listLocalModels, resolveLocalModel,
-  createRouteHandlers, sanitizeValue, resolveDataDir, normalizeStyled
+  createRouteHandlers, sanitizeValue, resolveDataDir, normalizeStyled, createSiteHistoryStore
 } from '../index.js';
 
 const REF = 'TEST_A6API_KEY';
@@ -223,4 +223,52 @@ test('styled snapshots are sanitized, stored, listed, and can upgrade an existin
   assert.throws(() => store.save({ jobId: 'suite_big', snapshot: snap, styled: { html: '<div>' + 'x'.repeat(2000001) + '</div>', css: '.x{}' } }), /invalid|too large/i);
   assert.equal(normalizeStyled({ html: '<script>x</script>', css: '.x{}' }), null);
   assert.equal(normalizeStyled({ html: '<div>x</div>', css: '' }), null);
+});
+
+test('site history store mirrors the site localStorage entry with validation and no archive exposure', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dmt-site-history-'));
+  const store = createSiteHistoryStore(dir);
+  assert.equal(store.read(), null);
+  assert.throws(() => store.save('not json'), (e) => e.code === 'INVALID_SITE_HISTORY');
+  assert.throws(() => store.save('{}'), (e) => e.code === 'INVALID_SITE_HISTORY');
+  const value = JSON.stringify([{ jobId: 'suite_h1', accessToken: 'site-job-token', modelName: 'deepseek-v4.1-flash-1017', verdict: 'pass' }]);
+  const saved = store.save(value);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.bytes > 0, true);
+  assert.equal(JSON.stringify(saved).includes('site-job-token'), false);
+  assert.equal(store.read(), value);
+  assert.equal(store.save('[]').ok, true);
+  assert.equal(store.read(), '[]');
+  const raw = fs.readFileSync(path.join(dir, 'site-history.json'), 'utf8');
+  assert.equal(JSON.parse(raw).key, 'aiapipk_model_detect_history_v1');
+  assert.equal(JSON.parse(raw).value, '[]');
+  const archives = createArchiveStore(dir);
+  archives.save({ jobId: 'suite_h1', snapshot: sampleSnapshot() });
+  assert.equal(JSON.stringify(archives.list()).includes('site-job-token'), false);
+});
+
+test('routes: site-history backup save/read is guarded and validates input', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dmt-history-routes-'));
+  const handlers = createRouteHandlers(Object.assign({}, depsBase(), { dataDir: dir, getConnection: () => ({ admit: () => ({ peer: { id: 'local' } }) }) }));
+  const route = handlers.find((r) => r.path === '/api/dsh-model-test/site-history');
+  assert.ok(route);
+  const empty = await call(route, fakeReq());
+  assert.equal(empty.status, 200);
+  assert.equal(empty.json.value, null);
+  const value = JSON.stringify([{ jobId: 'suite_h2', accessToken: 'secret-job-token', modelName: 'deepseek-v4.1-flash-1017' }]);
+  const saved = await call(route, fakeReq({ method: 'POST', body: { value } }));
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.ok, true);
+  assert.equal(JSON.stringify(saved.json).includes('secret-job-token'), false);
+  const got = await call(route, fakeReq());
+  assert.equal(got.status, 200);
+  assert.equal(got.json.value, value);
+  const bad = await call(route, fakeReq({ method: 'POST', body: { value: '{}' } }));
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json.code, 'INVALID_SITE_HISTORY');
+  const cross = await call(route, fakeReq({ headers: { 'sec-fetch-site': 'cross-site' } }));
+  assert.equal(cross.status, 403);
+  assert.equal((await call(route, fakeReq({ method: 'DELETE' }))).status, 405);
+  const closed = createRouteHandlers(Object.assign({}, depsBase(), { dataDir: dir, getConnection: () => undefined }));
+  assert.equal((await call(closed.find((r) => r.path === '/api/dsh-model-test/site-history'), fakeReq())).status, 503);
 });

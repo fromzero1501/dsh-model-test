@@ -4,7 +4,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 
 export const name = 'dsh-model-test';
-export const version = '0.2.0';
+export const version = '0.3.0';
 
 const ROUTE_PREFIX = '/api/dsh-model-test';
 const HEALTH_PATH = '/dsh-model-test/health';
@@ -12,6 +12,8 @@ const MAX_JSON_BODY = 2 * 1024 * 1024;
 const MAX_ARCHIVE_BODY = 6 * 1024 * 1024;
 const MAX_STYLED_HTML = 2 * 1000 * 1000;
 const MAX_STYLED_CSS = 3 * 1000 * 1000;
+const SITE_HISTORY_KEY = 'aiapipk_model_detect_history_v1';
+const MAX_SITE_HISTORY_BYTES = 1024 * 1024;
 const SENSITIVE_KEY = /^(?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|secret|x-detect-token|x-api-key|accessToken)$/i;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,120}$/;
 
@@ -264,6 +266,39 @@ export function createArchiveStore(baseDir = resolveDataDir()) {
   return { dir, list, read, save };
 }
 
+/* Local mirror of the detection site's own browser history entry. The site keeps
+   its "本浏览器最近检测记录" list in localStorage under SITE_HISTORY_KEY and needs
+   the job access tokens in those entries to reopen a record. This mirror lives in
+   the plugin's private data directory only (never in an archive or the repo), so
+   the site's own records survive our guest being released and DSH restarts just
+   as they would in a normal browser profile. */
+export function createSiteHistoryStore(baseDir = resolveDataDir()) {
+  const dir = baseDir;
+  const file = path.join(dir, 'site-history.json');
+  function ensureDir() { fs.mkdirSync(dir, { recursive: true }); }
+  function read() {
+    try {
+      if (!fs.existsSync(file)) return null;
+      const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return rec && rec.key === SITE_HISTORY_KEY && typeof rec.value === 'string' ? rec.value : null;
+    } catch { return null; }
+  }
+  function save(value) {
+    if (typeof value !== 'string' || value.length === 0) { const err = new Error('site history value is required'); err.code = 'INVALID_SITE_HISTORY'; throw err; }
+    if (Buffer.byteLength(value, 'utf8') > MAX_SITE_HISTORY_BYTES) { const err = new Error('site history is too large'); err.code = 'INVALID_SITE_HISTORY'; throw err; }
+    let parsed;
+    try { parsed = JSON.parse(value); } catch { const err = new Error('site history must be valid JSON'); err.code = 'INVALID_SITE_HISTORY'; throw err; }
+    if (!Array.isArray(parsed)) { const err = new Error('site history must be an array'); err.code = 'INVALID_SITE_HISTORY'; throw err; }
+    ensureDir();
+    const out = { schemaVersion: 1, key: SITE_HISTORY_KEY, updatedAt: new Date().toISOString(), bytes: Buffer.byteLength(value, 'utf8'), value };
+    const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(out), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, file);
+    return { ok: true, updatedAt: out.updatedAt, bytes: out.bytes };
+  }
+  return { dir, file, read, save };
+}
+
 function getByPath(obj, segments) {
   let cur = obj;
   for (const seg of segments || []) {
@@ -365,6 +400,7 @@ export async function resolveLocalModel({ llm, settings, credentials }, provider
 
 export function createRouteHandlers(deps) {
   const store = deps.store || createArchiveStore(deps.dataDir || resolveDataDir());
+  const siteHistory = deps.siteHistoryStore || createSiteHistoryStore(deps.dataDir || resolveDataDir());
   const getConnection = deps.getConnection || (() => undefined);
   const guard = async (req, res) => {
     const rejection = admissionRejection(req, getConnection());
@@ -411,6 +447,18 @@ export function createRouteHandlers(deps) {
     let body; try { body = await readJsonBody(req, MAX_ARCHIVE_BODY); } catch (error) { writeJson(res, 400, { ok: false, error: '请求格式无效', code: error && error.code || 'BAD_BODY' }); return; }
     try { const result = store.save(body && body.archive ? body.archive : body); writeJson(res, 200, result); }
     catch (error) { writeJson(res, 400, { ok: false, error: '存档写入失败', code: error && error.code || 'ARCHIVE_FAILED' }); }
+  } });
+  routes.push({ kind: 'exact', path: ROUTE_PREFIX + '/site-history', handler: async (req, res) => {
+    if (!(await guard(req, res))) return;
+    if (req.method === 'GET') {
+      try { writeJson(res, 200, { ok: true, value: siteHistory.read() }); }
+      catch { writeJson(res, 500, { ok: false, error: '读取站点记录失败' }); }
+      return;
+    }
+    if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+    let body; try { body = await readJsonBody(req, MAX_SITE_HISTORY_BYTES + 4096); } catch (error) { writeJson(res, 400, { ok: false, error: '请求格式无效', code: error && error.code || 'BAD_BODY' }); return; }
+    try { writeJson(res, 200, siteHistory.save(body && body.value)); }
+    catch (error) { writeJson(res, 400, { ok: false, error: '站点记录写入失败', code: error && error.code || 'SITE_HISTORY_FAILED' }); }
   } });
   routes.push({ kind: 'exact', path: ROUTE_PREFIX + '/archives/detail', handler: async (req, res) => {
     if (!(await guard(req, res))) return;
