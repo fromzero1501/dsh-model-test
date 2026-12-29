@@ -1,0 +1,8 @@
+node_modules/
+*.log
+*.bak
+*.bak-*
+.DS_Store
+site-detect-probe.png
+archives/
+.test-tmp/

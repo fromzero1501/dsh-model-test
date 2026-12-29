@@ -1,0 +1,5 @@
+# Register the host half of dsh-model-test.
+# The client half is exported as ./client and mounted by the DSH desktop client.
+- insert:
+    - id: dsh-model-test
+      name: dsh-model-test
