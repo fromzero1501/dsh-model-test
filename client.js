@@ -162,25 +162,61 @@ window.__ModuleLoader__.load({
         var doc = document;
         var formInput = doc.querySelector('#detect-address') || doc.querySelector('#detect-model-input');
         function textOf(el) { return el && el.textContent ? String(el.textContent) : ''; }
-        var nodes = doc.querySelectorAll('div');
-        var candidates = [];
-        for (var i = 0; i < nodes.length; i++) {
-          var el = nodes[i];
-          if (formInput && el.contains(formInput)) continue;
-          var txt = textOf(el);
-          if (txt.length < 30 || txt.length > 250000) continue;
-          if (!/(^|\s)space-y-4(\s|$)/.test(String(el.className || ''))) continue;
-          if (/填写要检测的接口/.test(txt)) continue;
-          if (!/项检查|已完成|综合结论|识别结果|需要留意|同题画图|模型验真|Token\s*账单|最像/.test(txt)) continue;
-          var score = txt.length;
-          if (/本浏览器最近检测记录/.test(txt)) score -= 50000;
-          if (/同题画图/.test(txt)) score += 5000;
-          if (/识别结果不够确定|综合结论/.test(txt)) score += 3000;
-          candidates.push({ el: el, score: score });
+        function hasResultMarkers(text) {
+          return /项检查|已完成|综合结论|识别结果|需要留意|同题画图|模型验真|Token\s*账单|最像|答对率|答对次数|和官方原版比一比|推理表现|画面预览|看答案解析/.test(String(text || ''));
         }
-        candidates.sort(function(a, b) { return b.score - a.score; });
-        var root = candidates.length ? candidates[0].el : null;
+        function findRightResultColumn() {
+          if (!formInput) return null;
+          var form = null;
+          try {
+            if (typeof formInput.closest === 'function') form = formInput.closest('form');
+          } catch (e) {}
+          if (!form) {
+            var p = formInput.parentNode;
+            while (p) {
+              if (p.tagName && String(p.tagName).toUpperCase() === 'FORM') { form = p; break; }
+              p = p.parentNode;
+            }
+          }
+          if (!form) return null;
+          var parent = form.parentElement || form.parentNode;
+          if (!parent || !parent.children) return null;
+          var loose = null;
+          var looseLen = 0;
+          for (var i = 0; i < parent.children.length; i++) {
+            var el = parent.children[i];
+            if (!el || el === form) continue;
+            if (typeof el.contains === 'function' && el.contains(formInput)) continue;
+            var txt = el.textContent ? String(el.textContent) : '';
+            if (txt.length < 30 || !hasResultMarkers(txt)) continue;
+            if (/(^|\s)lg:col-span-7(\s|$)/.test(String(el.className || ''))) return el;
+            if (txt.length > looseLen) { loose = el; looseLen = txt.length; }
+          }
+          return loose;
+        }
         var fallback = false;
+        var root = findRightResultColumn();
+        if (!root) {
+          var nodes = doc.querySelectorAll('div');
+          var candidates = [];
+          for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            if (formInput && el.contains(formInput)) continue;
+            var txt = textOf(el);
+            if (txt.length < 30 || txt.length > 250000) continue;
+            if (!/(^|\s)space-y-(4|5)(\s|$)/.test(String(el.className || ''))) continue;
+            if (/填写要检测的接口/.test(txt)) continue;
+            if (!hasResultMarkers(txt)) continue;
+            var score = txt.length;
+            if (/本浏览器最近检测记录/.test(txt)) score -= 50000;
+            if (/同题画图/.test(txt)) score += 5000;
+            if (/识别结果不够确定|综合结论/.test(txt)) score += 3000;
+            if (/答对率|答对次数|推理表现|画面预览/.test(txt)) score += 4000;
+            candidates.push({ el: el, score: score });
+          }
+          candidates.sort(function(a, b) { return b.score - a.score; });
+          root = candidates.length ? candidates[0].el : null;
+        }
         if (!root) {
           var all = doc.querySelectorAll('section, main, div');
           var best = null;
@@ -190,7 +226,7 @@ window.__ModuleLoader__.load({
             if (formInput && e2.contains(formInput)) continue;
             var t2 = textOf(e2);
             if (t2.length < 60 || t2.length > 200000) continue;
-            if (!/项检查|识别结果|同题画图|需要留意|综合结论/.test(t2)) continue;
+            if (!hasResultMarkers(t2)) continue;
             if (/本浏览器最近检测记录/.test(t2) && t2.length > 30000) continue;
             if (t2.length > bestLen) { best = e2; bestLen = t2.length; }
           }
@@ -205,7 +241,7 @@ window.__ModuleLoader__.load({
         for (var k = 0; k < bad.length; k++) { if (bad[k].parentNode) bad[k].parentNode.removeChild(bad[k]); }
         var inputs = clone.querySelectorAll('input');
         for (var m = 0; m < inputs.length; m++) inputs[m].removeAttribute('value');
-        var withAttrs = clone.querySelectorAll('*');
+        var withAttrs = [clone].concat(Array.prototype.slice.call(clone.querySelectorAll('*')));
         for (var n = 0; n < withAttrs.length; n++) {
           var attrs = withAttrs[n].attributes || [];
           for (var a = attrs.length - 1; a >= 0; a--) {
@@ -225,7 +261,7 @@ window.__ModuleLoader__.load({
           var href = links[l].href;
           if (!href) continue;
           try {
-            var res = await fetch(href, { credentials: 'omit' });
+            var res = await fetch(href, { credentials: 'same-origin' });
             if (res.ok) {
               var sheetText = await res.text();
               if (sheetText) cssParts.push(sheetText);

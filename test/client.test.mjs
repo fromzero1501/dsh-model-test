@@ -144,6 +144,132 @@ test('styled archive document is script-free and keeps the site stylesheet', () 
   assert.equal(doc.includes('</style><script>x</script>'), false);
 });
 
+test('capture keeps the whole right-hand result column for IQ reports with same-origin CSS', async () => {
+  class FakeElement {
+    constructor(tag, opts) {
+      opts = opts || {};
+      this.tagName = String(tag).toUpperCase();
+      this.className = opts.className || '';
+      this.attrs = Object.assign({}, opts.attrs || {});
+      this.children = [];
+      this.parentNode = null;
+      this._text = opts.text || '';
+      this.href = opts.href || '';
+    }
+    get parentElement() { return this.parentNode; }
+    get textContent() { return this._text + this.children.map((child) => child.textContent).join(''); }
+    get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value: String(value) })); }
+    get outerHTML() {
+      const attrs = Object.entries(this.attrs).map(([name, value]) => ' ' + name + '="' + String(value) + '"').join('');
+      return '<' + this.tagName.toLowerCase() + attrs + '>' + this._text + this.children.map((child) => child.outerHTML).join('') + '</' + this.tagName.toLowerCase() + '>';
+    }
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+    contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
+    closest(sel) {
+      let node = this;
+      while (node) {
+        if (sel === 'form' && node.tagName === 'FORM') return node;
+        node = node.parentNode;
+      }
+      return null;
+    }
+    cloneNode(deep) {
+      const copy = new FakeElement(this.tagName, { className: this.className, attrs: this.attrs, text: this._text, href: this.href });
+      if (deep) this.children.forEach((child) => copy.appendChild(child.cloneNode(true)));
+      return copy;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    removeAttribute(name) { delete this.attrs[name]; }
+    matches(selector) {
+      const sel = selector.trim();
+      if (sel === '*') return true;
+      const inputMatch = /^input\[type="([^"]+)"\]$/.exec(sel);
+      if (inputMatch) return this.tagName === 'INPUT' && this.attrs.type === inputMatch[1];
+      const linkMatch = /^link\[rel~="([^"]+)"\]$/.exec(sel);
+      if (linkMatch) return this.tagName === 'LINK' && String(this.attrs.rel || '').split(/\s+/).includes(linkMatch[1]);
+      return this.tagName === sel.toUpperCase();
+    }
+    querySelectorAll(selector) {
+      const parts = selector.split(',').map((part) => part.trim());
+      const out = [];
+      const walk = (node) => {
+        node.children.forEach((child) => {
+          if (parts.some((part) => child.matches(part))) out.push(child);
+          walk(child);
+        });
+      };
+      walk(this);
+      return out;
+    }
+  }
+  function buildDoc(hasResult) {
+    const body = new FakeElement('body');
+    const input = new FakeElement('input', { attrs: { id: 'detect-address', value: 'sk-secret' } });
+    const form = new FakeElement('form', { className: 'lg:col-span-5 rounded-2xl', text: '填写要检测的接口 ' });
+    form.appendChild(input);
+    const grid = new FakeElement('div', { className: 'grid lg:grid-cols-12' });
+    const right = new FakeElement('div', {
+      className: 'lg:col-span-7 space-y-5 scroll-mt-20',
+      attrs: { onclick: 'alert(1)' },
+      text: hasResult ? '推理表现正常 答对率 100% 答对次数 1/1 和官方原版比一比（正确答案：21）' : '正在读取检测结果，请稍候'
+    });
+    right.appendChild(new FakeElement('span', { className: 'rounded-2xl', text: '答对率 100%' }));
+    right.appendChild(new FakeElement('script', { text: 'alert(1)' }));
+    grid.appendChild(form);
+    grid.appendChild(right);
+    body.appendChild(grid);
+    const link = new FakeElement('link', { attrs: { rel: 'stylesheet', href: 'http://127.0.0.1:57321/assets/style.css' }, href: 'http://127.0.0.1:57321/assets/style.css' });
+    const style = new FakeElement('style', { text: '.bg-emerald-50{background:#ecfdf5}' });
+    return {
+      body,
+      title: 'AIAPIPK 检测报告',
+      querySelector(sel) {
+        if (sel === '#detect-address') return input;
+        if (sel === '#detect-model-input') return null;
+        if (sel === 'main') return null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'style') return [style];
+        if (sel === 'link[rel~="stylesheet"]') return [link];
+        return body.querySelectorAll(sel);
+      },
+      getElementById() { return null; }
+    };
+  }
+  const fetchCalls = [];
+  const fetch = async (url, options) => {
+    fetchCalls.push({ url, options });
+    return { ok: true, text: async () => '.lg\\:col-span-7{padding:1rem}' };
+  };
+  const { api, sandbox } = loadClient();
+  sandbox.fetch = fetch;
+  sandbox.document = buildDoc(true);
+  const cap = await api.__test.dmtCaptureReport();
+  assert.equal(cap.ok, true);
+  assert.equal(cap.fallback, false);
+  assert.equal(cap.html.includes('推理表现正常'), true);
+  assert.equal(cap.html.includes('答对率 100%'), true);
+  assert.equal(cap.html.includes('和官方原版比一比'), true);
+  assert.equal(cap.html.includes('填写要检测的接口'), false);
+  assert.equal(cap.html.includes('onclick'), false);
+  assert.equal(cap.html.includes('alert(1)'), false);
+  assert.equal(cap.css.includes('.bg-emerald-50'), true);
+  assert.equal(cap.css.includes('.lg\\:col-span-7'), true);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].options.credentials, 'same-origin');
+
+  sandbox.document = buildDoc(false);
+  const missing = await api.__test.dmtCaptureReport();
+  assert.equal(missing.ok, true);
+  assert.equal(missing.fallback, true);
+});
+
 test('site history helper restores only when the site has no key, and respects a cleared list', () => {
   const map = new Map();
   const fakeStorage = { getItem(k) { return map.has(k) ? map.get(k) : null; }, setItem(k, v) { map.set(k, String(v)); }, removeItem(k) { map.delete(k); } };
